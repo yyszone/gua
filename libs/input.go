@@ -60,7 +60,7 @@ func (im *InputMethod) SetInputIME(enable bool) error {
 
 	// 检查是否已安装
 	if !im.IsInstalled() {
-		return &InputIMEError{Message: "AdbKeyboard 输入法未安装，请先安装 app-uiautomator.apk"}
+		return &InputIMEError{Message: "AdbKeyboard 输入法未安装，请先单独安装 AdbKeyboard"}
 	}
 
 	// 启用并设置为默认输入法
