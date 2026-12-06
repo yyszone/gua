@@ -785,20 +785,20 @@ func ClearImageTemplateCache() {
 // 未找到或截图/模板错误时返回 (-1, -1, -1)，错误会写入标准日志。
 //
 // 该方法直接使用 libs.Device.Screenshot，无需 Gouia 再包装截图接口。
-func (d *Device) FindImage(targetNames interface{}, threshold float64, usePerc bool, maxRetry ...int) (float64, float64, int) {
+func (d *Device) FindImage(targetNames interface{}, threshold float64, usePerc bool, maxRetry ...int) (float64, float64, int, string) {
 	if d == nil {
 		log.Printf("[Gua FindImage] device is nil")
-		return -1, -1, -1
+		return -1, -1, -1, ""
 	}
 	if err := imageMatchValidateOptions(ImageMatchOptions{Threshold: threshold}); err != nil {
 		log.Printf("[Gua FindImage] invalid threshold %.4f: %v", threshold, err)
-		return -1, -1, -1
+		return -1, -1, -1, ""
 	}
 
 	names, err := imageMatchNormalizeNames(targetNames)
 	if err != nil {
 		log.Printf("[Gua FindImage] invalid target names: %v", err)
-		return -1, -1, -1
+		return -1, -1, -1, ""
 	}
 
 	retries := 30
@@ -809,11 +809,11 @@ func (d *Device) FindImage(targetNames interface{}, threshold float64, usePerc b
 	candidates, err := imageMatchLoadCandidates(names)
 	if err != nil {
 		log.Printf("[Gua FindImage] load templates failed: %v", err)
-		return -1, -1, -1
+		return -1, -1, -1,""
 	}
 	if len(candidates) == 0 {
 		log.Printf("[Gua FindImage] no template files found: %v (dir=%s)", names, GetImageTemplateDir())
-		return -1, -1, -1
+		return -1, -1, -1, ""
 	}
 
 	workers := imageMatchResolveWorkers(0)
@@ -894,7 +894,7 @@ func (d *Device) FindImage(targetNames interface{}, threshold float64, usePerc b
 				x /= float64(width)
 				y /= float64(height)
 			}
-			return x, y, best.nameIdx
+			return x, y, best.nameIdx, best.path
 		}
 
 		lastScreen = append(lastScreen[:0], screenData...)
@@ -903,7 +903,7 @@ func (d *Device) FindImage(targetNames interface{}, threshold float64, usePerc b
 		}
 	}
 
-	return -1, -1, -1
+	return -1, -1, -1, ""
 }
 
 // FindImageMulti 在设备当前屏幕中查找同一模板的所有匹配位置。
