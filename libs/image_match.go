@@ -21,10 +21,9 @@ import (
 )
 
 const (
-	imageMatchCoarseStep = 4
-	imageMatchSampleStep = 4
-	imageMatchFineRadius = imageMatchCoarseStep + 1
-
+	imageMatchCoarseStep            = 4
+	imageMatchSampleStep            = 4
+	imageMatchFineRadius            = imageMatchCoarseStep + 1
 	imageMatchFlatVarianceThreshold = 120.0
 	imageMatchMaxFlatPenalty        = 0.5
 )
@@ -34,7 +33,7 @@ var (
 	ErrNoImageData = errors.New("图像数据为空")
 	// ErrInvalidImage 表示图像无法解码或图像尺寸无效。
 	ErrInvalidImage = errors.New("无效图像")
-	// ErrInvalidMatchThreshold 表示相似度阈值不在 [0, 1] 范围内。
+	// ErrInvalidMatchThreshold 表示相似度阈值不在 [0, 1] 范围内 。
 	ErrInvalidMatchThreshold = errors.New("相似度阈值必须在 0 到 1 之间")
 	// ErrTemplateLarger 表示模板图比屏幕截图大。
 	ErrTemplateLarger = errors.New("模板比截图大")
@@ -814,7 +813,7 @@ func (d *Device) FindImage(
 	candidates, err := imageMatchLoadCandidates(names)
 	if err != nil {
 		log.Printf("[Gua FindImage] load templates failed: %v", err)
-		return -1, -1, -1,"", 0
+		return -1, -1, -1, "", 0
 	}
 	if len(candidates) == 0 {
 		log.Printf("[Gua FindImage] no template files found: %v (dir=%s)", names, GetImageTemplateDir())
@@ -1241,5 +1240,3 @@ func imageMatchLoadTemplate(path string) (*ImageTemplate, error) {
 	imageMatchTemplateCacheMu.Unlock()
 	return tpl, nil
 }
-
-
