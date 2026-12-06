@@ -283,6 +283,135 @@ fmt.Println(res.Output)
 2. **OCR**: 使用 OCR 功能需在本地安装 [Tesseract-OCR](https://github.com/tesseract-ocr/tesseract) 并配置到 PATH。
 3. **ADB**: 宿主机需运行 `adb server`（默认 5037 端口）。
 
+
+# Gouia 图像匹配性能测试
+
+本文介绍如何使用 `test_findimage.sh` 对 Gouia 图像匹配算法进行性能测试，包括指定设备截图、模板目录、模板前缀，以及统计匹配耗时、成功率和资源占用。
+
+## 1. 测试环境
+
+测试前需要准备：
+
+- Go 开发环境
+- ADB 工具
+- 已连接且可以正常截图的 Android 设备
+- 待测试的截图模板目录
+
+确认设备连接：
+
+```bash
+adb devices
+```
+
+## 2. 基本用法
+
+在项目根目录执行：
+
+```bash
+./test_findimage.sh \
+  --device 设备IP:端口 \
+  --template-dir "模板目录" \
+  --template-prefix "模板文件名前缀"
+```
+
+例如：
+
+```bash
+GOUIA_TEST_COUNT=0 GOUIA_TEST_DURATION=30s ./test_findimage.sh \
+  --device 192.168.31.182:5555 \
+  --template-dir "/home/yys/gouia/find_pic/应用宝" \
+  --template-prefix "应用宝_提现"
+```
+
+## 3. 测试参数
+
+| 参数 | 说明 |
+|---|---|
+| `--device` | 指定 Android 设备地址 |
+| `--template-dir` | 指定图像模板目录 |
+| `--template-prefix` | 指定需要测试的模板文件名前缀 |
+| `GOUIA_TEST_COUNT` | 指定测试次数，设置为 `0` 时配合持续时间进行测试 |
+| `GOUIA_TEST_DURATION` | 指定性能测试持续时间，例如 `30s` |
+
+## 4. 测试结果
+
+测试完成后会输出以下信息：
+
+- 截图尺寸
+- 模板数量
+- 匹配阈值
+- CPU 核心数
+- 总匹配次数
+- 完成轮数
+- 匹配成功次数
+- 匹配失败次数
+- 成功率
+- 算法总耗时
+- 平均单次匹配耗时
+- 最快匹配耗时
+- 最慢匹配耗时
+- CPU 平均占用率
+- CPU 峰值占用率
+- RSS 峰值内存
+- Go Heap 峰值内存
+
+同时会输出每个模板的详细匹配结果，包括成功次数、成功率、平均耗时、相似度和匹配坐标。
+
+## 5. 新旧算法性能对比
+
+为了保证测试结果具有可比性，建议：
+
+1. 使用相同的 Android 设备。
+2. 使用相同的截图内容。
+3. 使用相同的模板目录和模板前缀。
+4. 使用相同的匹配阈值。
+5. 使用相同的测试持续时间。
+6. 尽量在相同设备负载下测试。
+
+重点对比：
+
+| 指标 | 对比目的 |
+|---|---|
+| 总匹配次数 | 判断整体吞吐量 |
+| 平均单次耗时 | 判断算法执行效率 |
+| 最快耗时 | 观察最佳匹配性能 |
+| 最慢耗时 | 观察最差匹配性能 |
+| 成功率 | 确认优化没有影响匹配效果 |
+| CPU 占用 | 判断 CPU 开销变化 |
+| RSS / Go Heap | 判断内存占用变化 |
+
+## 6. Go 测试注意事项
+
+性能测试 `TestImageMatchPerformance` 需要提供截图环境变量 `GOUIA_TEST_SCREENSHOT`。
+
+因此，直接执行：
+
+```bash
+go test ./libs
+```
+
+如果没有设置该环境变量，可能出现：
+
+```text
+缺少 GOUIA_TEST_SCREENSHOT
+```
+
+这不代表图像匹配代码编译失败，而是性能测试缺少必要的截图输入。
+
+只检查测试代码是否能够编译，可以执行：
+
+```bash
+go test ./libs -run '^$'
+```
+
+检查整个项目能否正常构建：
+
+```bash
+go build ./...
+```
+
+**建议使用 `test_findimage.sh` 作为日常图像匹配性能测试入口**，它会负责测试所需的设备截图和测试参数准备。
+
 ## 📜 许可证
 
 本项目采用 **MIT** 许可证开源。
