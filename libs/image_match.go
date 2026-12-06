@@ -850,6 +850,7 @@ func (d *Device) FindImage(targetNames interface{}, threshold float64, usePerc b
 		type matchOutcome struct {
 			result  ImageMatchResult
 			nameIdx int
+			path    string
 			err     error
 		}
 		outcomes := make([]matchOutcome, len(candidates))
@@ -866,6 +867,7 @@ func (d *Device) FindImage(targetNames interface{}, threshold float64, usePerc b
 				outcomes[index] = matchOutcome{
 					result:  result,
 					nameIdx: candidate.nameIdx,
+					path:    candidate.path,
 					err:     matchErr,
 				}
 			}(index, candidate)
