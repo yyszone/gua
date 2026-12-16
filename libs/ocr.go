@@ -1,8 +1,8 @@
-// Package libs provides the Gouia Device OCR compatibility API backed by
+// Package libs provides Gouia's Device.OCR compatibility API backed by
 // github.com/yyszone/gouiaocr's persistent ncnn worker.
 //
-// Replace the old libs/tesseract_ocr.go with this file. Do not keep both files,
-// because OCROptions, OCRResult, OCRRegion and Device.OCR would be declared twice.
+// Keep this file instead of the old tesseract_ocr.go. Do not keep both files,
+// because they declare the same OCR API and cache symbols.
 package libs
 
 import (
@@ -15,7 +15,11 @@ import (
 	"image/color"
 	_ "image/jpeg"
 	"image/png"
+	"log"
 	"math"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -27,14 +31,14 @@ import (
 const (
 	ocrCacheTTL       = 3 * time.Second
 	ocrCallTimeout    = 30 * time.Second
-	ocrDefaultHGap    = 30
-	ocrDefaultVGap    = 10
+	ocrDefaultHGap    = 30 // retained for source compatibility
+	ocrDefaultVGap    = 10 // retained for source compatibility
 	ocrMaxCacheDevice = 512
 )
 
-// OCROptions keeps the legacy Gouia/Tesseract call signature. PSM and Config
-// remain for source compatibility; the ncnn model controls its own layout and
-// inference settings, so those two Tesseract-specific options are not applied.
+// OCROptions keeps the old Gouia/Tesseract call signature so existing tasks
+// do not need to be rewritten. PSM, Config, Lang and the gap thresholds are
+// compatibility fields; the PP-OCR model/config determines recognition.
 type OCROptions struct {
 	ImageBytes  []byte
 	Lang        string
@@ -42,9 +46,7 @@ type OCROptions struct {
 	Config      string
 	SearchText  string
 	BinarizeNum int
-	// Retained for source compatibility. ncnn returns line-level boxes rather
-	// than Tesseract word boxes, so these legacy TSV grouping thresholds are
-	// not applied by the ncnn backend.
+
 	HorizontalGapThreshold int
 	VerticalGapThreshold   int
 	XYPercentage           bool
@@ -74,30 +76,37 @@ type ocrCacheEntry struct {
 }
 
 var (
-	// One persistent GouiaOCR service is shared by all Device instances.
+	// One long-lived service/worker is shared by all Device instances.
 	ocrService       *adapter.Service
 	ocrServiceMu     sync.Mutex
 	ocrServiceLifeMu sync.RWMutex
 
-	// Local fallback lock. If DistLockHook is installed by Gouia, that hook is
-	// used instead so multiple processes can coordinate OCR access.
+	// Local serialization fallback. DistLockHook can coordinate separate
+	// Gouia processes when the application installs it at startup.
 	ocrMutex sync.Mutex
 
-	// Cache is isolated by Device serial. Each device retains at most one result.
 	deviceOCRCaches   = make(map[string]*ocrCacheEntry)
 	deviceOCRCachesMu sync.RWMutex
 
-	// DistLockHook optionally injects Gouia's distributed lock. The callback
-	// should return an unlock function and must not import this package.
+	// DistLockHook is optional. Configure it once during application startup.
 	DistLockHook func(serial string, timeout time.Duration) (unlock func(), err error)
+
+	ocrInitWarningMu sync.Mutex
+	ocrInitWarning   string
 )
 
-// InitGouiaOCR initializes the ncnn worker once. Call it during Gouia startup.
-// Device.OCR also initializes lazily, so explicit initialization is optional.
+// InitGouiaOCR initializes the native worker once. It is optional because
+// Device.OCR initializes lazily on the first call.
 func InitGouiaOCR() error {
 	ocrServiceLifeMu.Lock()
 	defer ocrServiceLifeMu.Unlock()
-	return initGouiaOCRLocked()
+
+	if err := initGouiaOCRLocked(); err != nil {
+		logOCRInitFailure(err)
+		return err
+	}
+	clearOCRInitWarning()
+	return nil
 }
 
 func initGouiaOCRLocked() error {
@@ -106,17 +115,20 @@ func initGouiaOCRLocked() error {
 	if ocrService != nil {
 		return nil
 	}
+
+	if err := configureOCRRuntimePaths(); err != nil {
+		return err
+	}
 	service, err := adapter.New()
 	if err != nil {
-		return fmt.Errorf("初始化 GouiaOCR ncnn 引擎失败: %w", err)
+		return fmt.Errorf("初始化 GouiaOCR 失败：%w", err)
 	}
 	ocrService = service
 	return nil
 }
 
-// CloseGouiaOCR shuts down the persistent worker. Call once when Gouia exits,
-// after OCR-using goroutines have stopped. The next OCR call can initialize it
-// again if the application intentionally restarts the service.
+// CloseGouiaOCR stops the persistent worker. Call it once after all OCR
+// goroutines have stopped, normally during application shutdown.
 func CloseGouiaOCR() error {
 	ocrServiceLifeMu.Lock()
 	defer ocrServiceLifeMu.Unlock()
@@ -132,42 +144,48 @@ func CloseGouiaOCR() error {
 	return service.Close()
 }
 
+// getGouiaOCRLocked returns the shared service. The caller holds
+// ocrServiceLifeMu.RLock or ocrServiceLifeMu.Lock.
 func getGouiaOCRLocked() (*adapter.Service, error) {
 	ocrServiceMu.Lock()
 	defer ocrServiceMu.Unlock()
 	if ocrService != nil {
 		return ocrService, nil
 	}
+
+	if err := configureOCRRuntimePaths(); err != nil {
+		return nil, err
+	}
 	service, err := adapter.New()
 	if err != nil {
-		return nil, fmt.Errorf("初始化 GouiaOCR ncnn 引擎失败: %w", err)
+		return nil, fmt.Errorf("初始化 GouiaOCR 失败：%w", err)
 	}
 	ocrService = service
 	return service, nil
 }
 
-// OCR recognizes the provided image, or takes a fresh device screenshot when
-// ImageBytes is empty. The public signature is compatible with the old
-// libs.Device.OCR(OCROptions) method used throughout Gouia.
+// OCR recognizes ImageBytes, or captures a fresh device screenshot when
+// ImageBytes is empty. Compatibility guarantee: the first return value is
+// never nil, including on errors. Old callers that ignore err therefore get
+// an empty result rather than a nil-pointer panic.
 func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
-	// 兼容旧版调用：即使 OCR 失败，第一个返回值也不能为 nil。
-	// 旧代码即使忽略 err，也不会因为访问 ocrRes.AllText 而发生空指针。
+	result = emptyOCRResult()
 	defer func() {
 		if result == nil {
-			result = &OCRResult{
-				Regions: make([]OCRRegion, 0),
-			}
+			result = emptyOCRResult()
 		}
 	}()
+
 	if d == nil {
 		return nil, errors.New("OCR: Device 为空")
 	}
 
+	// These fields are retained for compatibility with old Tesseract callers.
 	if opts.Lang == "" {
-		opts.Lang = "chi_sim" // compatibility only; model language is fixed by dict.txt
+		opts.Lang = "chi_sim"
 	}
 	if opts.PSM == 0 {
-		opts.PSM = 3 // compatibility only; ncnn detector does not use Tesseract PSM
+		opts.PSM = 3
 	}
 	if opts.HorizontalGapThreshold <= 0 {
 		opts.HorizontalGapThreshold = ocrDefaultHGap
@@ -176,7 +194,6 @@ func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
 		opts.VerticalGapThreshold = ocrDefaultVGap
 	}
 
-	// Use caller-supplied screenshot bytes first; otherwise capture the device.
 	imgData := opts.ImageBytes
 	if len(imgData) == 0 {
 		var err error
@@ -189,8 +206,6 @@ func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
 		return nil, errors.New("OCR: 图片数据为空")
 	}
 
-	// The cache key includes all options that can affect this compatibility
-	// layer. PSM/Config/gap fields are retained in the key for old callers.
 	cacheDeviceKey := d.serial
 	if cacheDeviceKey == "" {
 		cacheDeviceKey = fmt.Sprintf("device:%p", d)
@@ -201,8 +216,8 @@ func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
 		return cached, nil
 	}
 
-	// Optional legacy preprocessing. It is off by default and only allocates
-	// a second image when BinarizeNum is explicitly supplied.
+	// Legacy optional preprocessing. The normal path does not decode/re-encode
+	// the image, which avoids unnecessary memory and CPU overhead.
 	processedData := imgData
 	if opts.BinarizeNum > 0 && opts.BinarizeNum <= 255 {
 		var err error
@@ -212,8 +227,6 @@ func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
 		}
 	}
 
-	// Read dimensions cheaply for XYPercentage. ncnn returns boxes mapped back
-	// to original-image pixel coordinates.
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(processedData))
 	if err != nil {
 		return nil, fmt.Errorf("解析 OCR 图片尺寸失败: %w", err)
@@ -222,8 +235,6 @@ func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
 		return nil, errors.New("解析 OCR 图片尺寸失败: 图片宽高无效")
 	}
 
-	// Preserve the old optional distributed lock hook. Otherwise serialize
-	// local OCR calls; the shared adapter itself also protects its worker pipe.
 	unlock := func() {}
 	if DistLockHook != nil {
 		var lockErr error
@@ -243,12 +254,13 @@ func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ocrCallTimeout)
 	defer cancel()
 
-	// Hold the lifecycle read lock during the call so CloseGouiaOCR cannot stop
-	// the worker while a Device.OCR request is in flight.
+	// Keep the worker alive for the whole request; CloseGouiaOCR takes the
+	// exclusive lifecycle lock and therefore waits for in-flight OCR calls.
 	ocrServiceLifeMu.RLock()
 	service, err := getGouiaOCRLocked()
 	if err != nil {
 		ocrServiceLifeMu.RUnlock()
+		logOCRInitFailure(err)
 		return nil, err
 	}
 	nativeResult, inferErr := service.RecognizeBytes(ctx, processedData)
@@ -257,12 +269,25 @@ func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
 		return nil, fmt.Errorf("GouiaOCR ncnn 识别失败: %w", inferErr)
 	}
 
+	clearOCRInitWarning()
 	result = convertGouiaOCRResult(nativeResult, opts, float64(cfg.Width), float64(cfg.Height))
 	putCachedOCR(cacheDeviceKey, imgHash, optionKey, result)
 	return cloneOCRResult(result), nil
 }
 
-// InvalidateOCRCache clears the cached result for this device.
+// OCRText is a convenience method for callers that only need plain text.
+func (d *Device) OCRText(opts OCROptions) (string, error) {
+	result, err := d.OCR(opts)
+	if err != nil {
+		return "", err
+	}
+	if result == nil {
+		return "", nil
+	}
+	return result.AllText, nil
+}
+
+// InvalidateOCRCache removes the cached result for this device.
 func (d *Device) InvalidateOCRCache() {
 	if d == nil {
 		return
@@ -276,13 +301,8 @@ func (d *Device) InvalidateOCRCache() {
 	deviceOCRCachesMu.Unlock()
 }
 
-// OCRText is a convenience method for callers that only need the joined text.
-func (d *Device) OCRText(opts OCROptions) (string, error) {
-	result, err := d.OCR(opts)
-	if err != nil {
-		return "", err
-	}
-	return result.AllText, nil
+func emptyOCRResult() *OCRResult {
+	return &OCRResult{Regions: make([]OCRRegion, 0)}
 }
 
 func hashImgData(data []byte) uint64 {
@@ -291,11 +311,11 @@ func hashImgData(data []byte) uint64 {
 	return h.Sum64()
 }
 
+// Only options that actually affect this adapter are included. PSM, Config,
+// Lang and word-gap values are Tesseract compatibility fields and are ignored
+// by PP-OCRv6, so they should not force unnecessary cache misses.
 func optsKey(o OCROptions) string {
-	return fmt.Sprintf("%s|%d|%s|%d|%d|%d|%t|%s|%s",
-		o.Lang, o.PSM, o.SearchText,
-		o.BinarizeNum, o.HorizontalGapThreshold, o.VerticalGapThreshold,
-		o.XYPercentage, o.TextPadding, o.Config)
+	return fmt.Sprintf("%s|%d|%t|%s", o.SearchText, o.BinarizeNum, o.XYPercentage, o.TextPadding)
 }
 
 func getCachedOCR(device string, imgHash uint64, key string) *OCRResult {
@@ -314,15 +334,14 @@ func getCachedOCR(device string, imgHash uint64, key string) *OCRResult {
 func putCachedOCR(device string, imgHash uint64, key string, result *OCRResult) {
 	now := time.Now()
 	deviceOCRCachesMu.Lock()
-	// Opportunistically remove expired entries so serials from disconnected
-	// devices do not accumulate forever.
+	defer deviceOCRCachesMu.Unlock()
+
 	for serial, entry := range deviceOCRCaches {
 		if now.Sub(entry.createdAt) >= ocrCacheTTL {
 			delete(deviceOCRCaches, serial)
 		}
 	}
 	if len(deviceOCRCaches) >= ocrMaxCacheDevice {
-		// Cache is intentionally tiny; drop the oldest entry.
 		var oldestKey string
 		var oldest time.Time
 		for serial, entry := range deviceOCRCaches {
@@ -338,25 +357,25 @@ func putCachedOCR(device string, imgHash uint64, key string, result *OCRResult) 
 		imgHash: imgHash, optsKey: key,
 		result: cloneOCRResult(result), createdAt: now,
 	}
-	deviceOCRCachesMu.Unlock()
 }
 
 func cloneOCRResult(src *OCRResult) *OCRResult {
 	if src == nil {
-		return &OCRResult{}
+		return emptyOCRResult()
 	}
-	out := &OCRResult{AllText: src.AllText}
-	if len(src.Regions) > 0 {
-		out.Regions = append([]OCRRegion(nil), src.Regions...)
+	out := &OCRResult{
+		Regions: make([]OCRRegion, 0, len(src.Regions)),
+		AllText: src.AllText,
 	}
+	out.Regions = append(out.Regions, src.Regions...)
 	return out
 }
 
 func convertGouiaOCRResult(src gouiaocr.Result, opts OCROptions, imgW, imgH float64) *OCRResult {
-	out := &OCRResult{Regions: make([]OCRRegion, 0, len(src.Regions))}
-
+	out := emptyOCRResult()
 	regions := src.Regions
 	if len(regions) == 0 && len(src.Lines) > 0 {
+		regions = make([]gouiaocr.Region, 0, len(src.Lines))
 		for _, line := range src.Lines {
 			regions = append(regions, gouiaocr.Region{
 				Text:     line.Text,
@@ -396,8 +415,6 @@ func convertGouiaOCRResult(src gouiaocr.Result, opts OCROptions, imgW, imgH floa
 		textBuilder.WriteString(opts.TextPadding)
 	}
 
-	// When the worker returns only a plain text result (no regions), retain it
-	// for callers that only consume AllText. SearchText is applied to that text.
 	if len(out.Regions) == 0 && len(regions) == 0 && src.AllText != "" {
 		if opts.SearchText == "" || strings.Contains(src.AllText, opts.SearchText) {
 			out.AllText = src.AllText
@@ -408,8 +425,204 @@ func convertGouiaOCRResult(src gouiaocr.Result, opts OCROptions, imgW, imgH floa
 	return out
 }
 
-// binarizeImage is retained for compatibility with existing Gouia callers
-// that explicitly set BinarizeNum. The default path does not decode/re-encode.
+// configureOCRRuntimePaths automatically locates a matching native worker
+// and the architecture-independent model assets. Explicit environment paths
+// always take precedence.
+func configureOCRRuntimePaths() error {
+	workerEnv := strings.TrimSpace(os.Getenv("GOUIAOCR_WORKER"))
+	modelEnv := strings.TrimSpace(os.Getenv("GOUIAOCR_MODEL_CONFIG"))
+
+	if workerEnv != "" {
+		path, err := absoluteExistingFile(workerEnv)
+		if err != nil {
+			return fmt.Errorf("GOUIAOCR_WORKER 指定的 Worker 不存在或不可用：%s；%w", workerEnv, err)
+		}
+		if err := checkWorkerExecutable(path); err != nil {
+			return err
+		}
+		if err := os.Setenv("GOUIAOCR_WORKER", path); err != nil {
+			return err
+		}
+	} else {
+		workerPath := findOCRWorker()
+		if workerPath == "" {
+			return missingOCRWorkerError()
+		}
+		if err := checkWorkerExecutable(workerPath); err != nil {
+			return err
+		}
+		if err := os.Setenv("GOUIAOCR_WORKER", workerPath); err != nil {
+			return err
+		}
+	}
+
+	if modelEnv != "" {
+		path, err := absoluteExistingFile(modelEnv)
+		if err != nil {
+			return fmt.Errorf("GOUIAOCR_MODEL_CONFIG 指定的模型配置不存在：%s；%w", modelEnv, err)
+		}
+		if err := os.Setenv("GOUIAOCR_MODEL_CONFIG", path); err != nil {
+			return err
+		}
+	} else {
+		modelPath := findOCRModelConfig()
+		if modelPath == "" {
+			return errors.New("找到了 GouiaOCR Worker，但没有找到模型配置 models/ppocrv6-tiny/config.json。请在 GouiaOCR 目录执行 make models，或设置 GOUIAOCR_MODEL_CONFIG 指向 config.json")
+		}
+		if err := os.Setenv("GOUIAOCR_MODEL_CONFIG", modelPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func findOCRWorker() string {
+	name := "gouiaocr-ncnn-worker"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	for _, root := range ocrSearchRoots() {
+		candidates := []string{
+			filepath.Join(root, "bin", runtime.GOOS+"-"+runtime.GOARCH, name),
+			filepath.Join(root, "bin", name),
+			filepath.Join(root, "ocr", "bin", name),
+			filepath.Join(root, name),
+		}
+		for _, candidate := range candidates {
+			if path, err := absoluteExistingFile(candidate); err == nil {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
+func findOCRModelConfig() string {
+	for _, root := range ocrSearchRoots() {
+		candidates := []string{
+			filepath.Join(root, "models", "ppocrv6-tiny", "config.json"),
+			filepath.Join(root, "ocr", "models", "ppocrv6-tiny", "config.json"),
+		}
+		for _, candidate := range candidates {
+			if path, err := absoluteExistingFile(candidate); err == nil {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
+func ocrSearchRoots() []string {
+	seeds := make([]string, 0, 8)
+	if root := strings.TrimSpace(os.Getenv("GOUIAOCR_HOME")); root != "" {
+		seeds = append(seeds, root)
+	}
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		exeDir := filepath.Dir(exe)
+		seeds = append(seeds, exeDir, filepath.Dir(exeDir))
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		seeds = append(seeds, cwd, filepath.Dir(cwd))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		seeds = append(seeds, filepath.Join(home, "GouiaOCR"), home)
+	}
+
+	seen := make(map[string]struct{})
+	roots := make([]string, 0, len(seeds)*3)
+	add := func(path string) {
+		if strings.TrimSpace(path) == "" {
+			return
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			abs = filepath.Clean(path)
+		}
+		abs = filepath.Clean(abs)
+		if _, ok := seen[abs]; ok {
+			return
+		}
+		seen[abs] = struct{}{}
+		roots = append(roots, abs)
+	}
+	for _, seed := range seeds {
+		add(seed)
+		add(filepath.Join(seed, "GouiaOCR"))
+		add(filepath.Join(seed, "gouiaocr"))
+	}
+	return roots
+}
+
+func absoluteExistingFile(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("路径为空")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if st.IsDir() {
+		return "", fmt.Errorf("路径是目录，不是文件：%s", abs)
+	}
+	return abs, nil
+}
+
+func checkWorkerExecutable(path string) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("检查 ncnn Worker 失败：%w", err)
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0111 == 0 {
+		return fmt.Errorf("GouiaOCR Worker 没有执行权限：%s；请执行 chmod +x %q", path, path)
+	}
+	return nil
+}
+
+func missingOCRWorkerError() error {
+	name := "gouiaocr-ncnn-worker"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return fmt.Errorf(
+		"没有找到当前平台的 GouiaOCR 原生程序（%s/%s）。\n"+
+			"请在 GouiaOCR 源码目录执行：\n"+
+			"  make models\n"+
+			"  GOUIAOCR_JOBS=2 make native\n"+
+			"然后将 bin/%s 放入 Gouia/bin/，或设置 GOUIAOCR_HOME 指向 GouiaOCR 目录。\n"+
+			"注意：Worker 必须与当前运行平台一致，不能用 Windows/Linux、32/64 位之间的 Worker 混用。",
+		runtime.GOOS, runtime.GOARCH, name,
+	)
+}
+
+func logOCRInitFailure(err error) {
+	if err == nil {
+		return
+	}
+	message := err.Error()
+	ocrInitWarningMu.Lock()
+	defer ocrInitWarningMu.Unlock()
+	if message == ocrInitWarning {
+		return
+	}
+	ocrInitWarning = message
+	log.Printf("[GouiaOCR] OCR 初始化失败：%s", message)
+}
+
+func clearOCRInitWarning() {
+	ocrInitWarningMu.Lock()
+	ocrInitWarning = ""
+	ocrInitWarningMu.Unlock()
+}
+
+// binarizeImage is retained for compatibility with existing callers that
+// explicitly set BinarizeNum. The default OCR path does not use it.
 func binarizeImage(imgData []byte, threshold uint8) ([]byte, error) {
 	src, _, err := image.Decode(bytes.NewReader(imgData))
 	if err != nil {
