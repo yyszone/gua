@@ -149,7 +149,16 @@ func getGouiaOCRLocked() (*adapter.Service, error) {
 // OCR recognizes the provided image, or takes a fresh device screenshot when
 // ImageBytes is empty. The public signature is compatible with the old
 // libs.Device.OCR(OCROptions) method used throughout Gouia.
-func (d *Device) OCR(opts OCROptions) (*OCRResult, error) {
+func (d *Device) OCR(opts OCROptions) (result *OCRResult, retErr error) {
+	// 兼容旧版调用：即使 OCR 失败，第一个返回值也不能为 nil。
+	// 旧代码即使忽略 err，也不会因为访问 ocrRes.AllText 而发生空指针。
+	defer func() {
+		if result == nil {
+			result = &OCRResult{
+				Regions: make([]OCRRegion, 0),
+			}
+		}
+	}()
 	if d == nil {
 		return nil, errors.New("OCR: Device 为空")
 	}
@@ -248,7 +257,7 @@ func (d *Device) OCR(opts OCROptions) (*OCRResult, error) {
 		return nil, fmt.Errorf("GouiaOCR ncnn 识别失败: %w", inferErr)
 	}
 
-	result := convertGouiaOCRResult(nativeResult, opts, float64(cfg.Width), float64(cfg.Height))
+	result = convertGouiaOCRResult(nativeResult, opts, float64(cfg.Width), float64(cfg.Height))
 	putCachedOCR(cacheDeviceKey, imgHash, optionKey, result)
 	return cloneOCRResult(result), nil
 }
