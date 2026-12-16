@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,44 @@ const (
 	ocrDefaultVGap    = 10 // retained for source compatibility
 	ocrMaxCacheDevice = 512
 )
+
+// GouiaOCRVersion returns the resolved Go module version embedded in the
+// Gouia executable. It reads build metadata and does not inspect files or
+// invoke the Go tool at runtime.
+//
+// When GouiaOCR is pinned in go.mod, this normally returns e.g. "v1.3.3".
+// For a local replace with no semantic version, it returns "devel (local replace)".
+func GouiaOCRVersion() string {
+	const modulePath = "github.com/yyszone/gouiaocr"
+
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info == nil {
+		return "unknown"
+	}
+
+	for _, dep := range info.Deps {
+		if dep.Path != modulePath {
+			continue
+		}
+
+		version := strings.TrimSpace(dep.Version)
+		if version != "" && version != "(devel)" {
+			return version
+		}
+		if dep.Replace != nil {
+			if v := strings.TrimSpace(dep.Replace.Version); v != "" {
+				return v
+			}
+			return "devel (local replace)"
+		}
+		if version != "" {
+			return version
+		}
+		return "unknown"
+	}
+
+	return "not linked"
+}
 
 // OCROptions keeps the old Gouia/Tesseract call signature so existing tasks
 // do not need to be rewritten. PSM, Config, Lang and gap thresholds are
