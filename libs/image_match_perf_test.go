@@ -298,7 +298,7 @@ func TestImageMatchPerformance(t *testing.T) {
 	}
 
 	if screenshotPath == "" {
-		t.Fatal("缺少 GOUIA_TEST_SCREENSHOT")
+		 t.Skip("跳过图片匹配性能测试：未设置 GOUIA_TEST_SCREENSHOT")
 	}
 	if templateDir == "" {
 		t.Fatal("缺少 GOUIA_TEST_TEMPLATE_DIR")
