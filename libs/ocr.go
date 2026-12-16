@@ -474,7 +474,7 @@ func convertGouiaOCRResult(src gouiaocr.Result, opts OCROptions, imgW, imgH floa
 }
 
 // configureOCRRuntimePaths finds the native Worker and either an unpacked model
-// or the v1.3.2 universal model archive. Explicit environment paths take priority.
+// or the v1.3.3 universal model archive. Explicit environment paths take priority.
 func configureOCRRuntimePaths() error {
 	workerPath := strings.TrimSpace(os.Getenv("GOUIAOCR_WORKER"))
 	if workerPath != "" {
@@ -537,11 +537,10 @@ func configureOCRRuntimePaths() error {
 			return err
 		}
 	} else {
-		// v1.3.2 resolves a missing config path by extracting ModelArchivePath.
-		// Use an absolute, deliberately non-existent path to force that fallback
-		// even when a source-only config.json (without weights) sits nearby.
-		sentinel := filepath.Join(os.TempDir(), fmt.Sprintf("gouiaocr-bundle-config-%d", os.Getpid()), "config.json")
-		if err := os.Setenv("GOUIAOCR_MODEL_CONFIG", sentinel); err != nil {
+		// Do not invent a temporary config path. v1.3.3 checks whether the
+		// default/source config directory is complete and falls back to the
+		// model archive when weights are absent.
+		if err := os.Unsetenv("GOUIAOCR_MODEL_CONFIG"); err != nil {
 			return err
 		}
 	}
@@ -757,8 +756,23 @@ func checkWorkerExecutable(path string) error {
 	if err != nil {
 		return fmt.Errorf("检查 ncnn Worker 失败：%w", err)
 	}
-	if runtime.GOOS != "windows" && st.Mode().Perm()&0111 == 0 {
-		return fmt.Errorf("GouiaOCR Worker 没有执行权限：%s；请执行 chmod +x %q", path, path)
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if st.Mode().Perm()&0o111 == 0 {
+		// ZIP extraction, Windows-to-WSL copies and some NAS tools may drop
+		// Unix execute bits. Repair them automatically on first startup.
+		mode := st.Mode().Perm() | 0o111
+		if err := os.Chmod(path, mode); err != nil {
+			return fmt.Errorf("GouiaOCR Worker 缺少执行权限，且自动修复失败：%s；%w（请确认文件系统允许 chmod，且目录不是 noexec 挂载）", path, err)
+		}
+		st, err = os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("重新检查 GouiaOCR Worker 权限失败：%w", err)
+		}
+		if st.Mode().Perm()&0o111 == 0 {
+			return fmt.Errorf("GouiaOCR Worker 执行权限仍不可用：%s（文件系统可能不支持 chmod）", path)
+		}
 	}
 	return nil
 }
