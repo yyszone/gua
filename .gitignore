@@ -36,3 +36,4 @@ Thumbs.db
 *.log
 # Windows 下载区域标记文件
 *:Zone.Identifier
+libs/image_match_perf_*.csv
