@@ -1,125 +1,157 @@
-
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Gouia 图像匹配纯算法性能测试
-# 不安装第三方软件
-
 DEVICE=""
-TEMPLATE_DIR=""
 SCREENSHOT=""
-COUNT=0
-THRESHOLD=0.90
+TEMPLATE_DIR=""
+COUNT="${GOUIA_TEST_COUNT:-0}"
+THRESHOLD="${GOUIA_TEST_THRESHOLD:-0.8}"
+DURATION="${GOUIA_TEST_DURATION:-30s}"
+TARGETS=()
+
+usage() {
+    cat <<'EOF'
+用法：
+  ./test_findimage.sh [参数]
+
+参数：
+  --device IP:PORT       ADB 设备
+  --template-dir DIR     图片模板根目录
+  --screenshot FILE      指定截图文件
+  --target NAME          匹配目标，可重复指定
+  --count N              测试次数，0 表示按持续时间测试
+  --duration TIME        测试持续时间，例如 30s、1m
+  --threshold FLOAT      匹配阈值
+  -h, --help             显示帮助
+
+示例：
+  ./test_findimage.sh \
+    --device 192.168.31.173:5555 \
+    --template-dir /home/yys/gouia/find_pic \
+    --target "应用宝_去下载" \
+    --target "应用_提现" \
+    --target "应用宝_去观看" \
+    --count 0 \
+    --duration 30s
+EOF
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --template-prefix)
-        TEMPLATE_PREFIX="$2"
-        shift 2
-        ;;
         --device)
-            DEVICE="$2"
+            DEVICE="${2:?缺少设备地址}"
             shift 2
             ;;
         --template-dir)
-            TEMPLATE_DIR="$2"
+            TEMPLATE_DIR="${2:?缺少模板目录}"
             shift 2
             ;;
         --screenshot)
-            SCREENSHOT="$2"
+            SCREENSHOT="${2:?缺少截图路径}"
+            shift 2
+            ;;
+        --target)
+            TARGETS+=("${2:?缺少目标名称}")
             shift 2
             ;;
         --count)
-            COUNT="$2"
+            COUNT="${2:?缺少测试次数}"
+            shift 2
+            ;;
+        --duration)
+            DURATION="${2:?缺少测试时长}"
             shift 2
             ;;
         --threshold)
-            THRESHOLD="$2"
+            THRESHOLD="${2:?缺少匹配阈值}"
             shift 2
             ;;
         -h|--help)
-            echo "用法:"
-            echo "./test_findimage.sh --device 设备地址 --template-dir 模板目录 --count 100"
-            echo "./test_findimage.sh --screenshot screen.png --template-dir 模板目录 --count 100"
+            usage
             exit 0
             ;;
         *)
-            echo "未知参数: $1"
+            echo "未知参数：$1"
+            usage
             exit 1
             ;;
     esac
 done
 
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-cd "$ROOT"
-
-if [[ ! -f go.mod ]]; then
-    echo "错误：当前目录没有 go.mod，请在 Gouia Go 项目根目录运行。"
+if [[ ${#TARGETS[@]} -eq 0 ]]; then
+    echo "错误：至少需要一个 --target"
     exit 1
 fi
 
-if [[ -z "$TEMPLATE_DIR" || ! -d "$TEMPLATE_DIR" ]]; then
+if [[ -z "$TEMPLATE_DIR" ]]; then
+    echo "错误：请使用 --template-dir 指定模板根目录"
+    exit 1
+fi
+
+if [[ ! -d "$TEMPLATE_DIR" ]]; then
     echo "错误：模板目录不存在：$TEMPLATE_DIR"
     exit 1
 fi
 
-if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then
-    echo "错误：--count 必须是大于或等于 0 的整数"
+if [[ -z "$SCREENSHOT" && -z "$DEVICE" ]]; then
+    echo "错误：必须指定 --device 或 --screenshot"
     exit 1
 fi
 
-TEMP_SCREENSHOT=""
+if [[ -n "$SCREENSHOT" && ! -f "$SCREENSHOT" ]]; then
+    echo "错误：截图文件不存在：$SCREENSHOT"
+    exit 1
+fi
 
-cleanup() {
-    if [[ -n "$TEMP_SCREENSHOT" ]]; then
-        rm -f "$TEMP_SCREENSHOT"
-    fi
-}
-trap cleanup EXIT
+if [[ ! "$COUNT" =~ ^[0-9]+$ ]]; then
+    echo "错误：--count 必须是非负整数"
+    exit 1
+fi
 
-# ADB 截图一次
-if [[ -z "$SCREENSHOT" ]]; then
-    if [[ -z "$DEVICE" ]]; then
-        echo "错误：请指定 --device 或 --screenshot"
-        exit 1
-    fi
+if ! command -v go >/dev/null 2>&1; then
+    echo "错误：未找到 Go"
+    exit 1
+fi
 
+if [[ -n "$DEVICE" ]]; then
     if ! command -v adb >/dev/null 2>&1; then
-        echo "错误：找不到 adb，请确认 ADB 已安装并在 PATH 中。"
+        echo "错误：未找到 adb"
         exit 1
     fi
 
-    TEMP_SCREENSHOT="$(mktemp --suffix=.png)"
-    SCREENSHOT="$TEMP_SCREENSHOT"
-
-    echo "正在通过 ADB 截图：$DEVICE"
-
-    if ! adb -s "$DEVICE" exec-out screencap -p > "$SCREENSHOT"; then
-        echo "错误：ADB 截图失败"
-        exit 1
-    fi
-else
-    if [[ ! -f "$SCREENSHOT" ]]; then
-        echo "错误：截图文件不存在：$SCREENSHOT"
+    if ! adb -s "$DEVICE" get-state >/dev/null 2>&1; then
+        echo "错误：ADB 设备不可用：$DEVICE"
         exit 1
     fi
 fi
 
+TARGET_TEXT=""
+for target in "${TARGETS[@]}"; do
+    if [[ -n "$TARGET_TEXT" ]]; then
+        TARGET_TEXT+=$'\n'
+    fi
+    TARGET_TEXT+="$target"
+done
+
+export GOUIA_TEST_DEVICE="$DEVICE"
 export GOUIA_TEST_SCREENSHOT="$SCREENSHOT"
 export GOUIA_TEST_TEMPLATE_DIR="$TEMPLATE_DIR"
+export GOUIA_TEST_TARGETS="$TARGET_TEXT"
 export GOUIA_TEST_COUNT="$COUNT"
+export GOUIA_TEST_DURATION="$DURATION"
 export GOUIA_TEST_THRESHOLD="$THRESHOLD"
-export GOUIA_TEST_TEMPLATE_PREFIX="$TEMPLATE_PREFIX"
-echo
-echo "======================================"
-echo " Gouia 图像匹配性能测试"
-echo "======================================"
-echo "截图:       $SCREENSHOT"
-echo "模板目录:   $TEMPLATE_DIR"
-echo "测试次数:   $COUNT"
-echo "匹配阈值:   $THRESHOLD"
-echo "截图方式:   $([[ -n "$DEVICE" ]] && echo ADB || echo 本地文件)"
-echo "======================================"
-echo
 
-go test ./libs -run '^TestImageMatchPerformance$' -count=1 -v
+echo "========== 图像匹配性能测试 =========="
+echo "设备：${DEVICE:-使用已有截图}"
+echo "模板目录：$TEMPLATE_DIR"
+echo "测试次数：$COUNT"
+echo "测试时长：$DURATION"
+echo "匹配阈值：$THRESHOLD"
+echo "测试目标："
+printf '  %s\n' "${TARGETS[@]}"
+echo "======================================="
+
+go test ./libs \
+    -run '^TestImageMatchPerformance$' \
+    -count=1 \
+    -v
