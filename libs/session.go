@@ -70,6 +70,7 @@ func (s *Session) jsonrpcCall(method string, params interface{}, timeout float64
 	}
 	return result, nil
 }
+
 // Restart 重启应用
 func (s *Session) Restart() error {
 	s.Device.AppStop(s.packageName)

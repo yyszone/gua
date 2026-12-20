@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/yyszone/gua/adb"
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
-	"sync"   
-	"github.com/yyszone/gua/adb"
 )
 
 // ---------- 外部接口和类型定义 ----------
@@ -20,7 +20,7 @@ import (
 type AdbDevice interface {
 	// CreateConnection 建立到设备的 TCP 连接
 	// network 通常为 "tcp"，port 为设备上服务监听端口
-	
+
 	CreateConnection(network string, port int) (net.Conn, error)
 	GetTransport(devicePort int) *http.Transport
 }
@@ -29,27 +29,27 @@ type AdbDevice interface {
 // 每次 CreateConnection 会建立一条新的 ADB 隧道，无需 adb forward，无需端口管理
 // 等同于 Python 中 AdbHTTPConnection 继承 HTTPConnection 并重写 connect() 的方案
 type AdbTunnelDevice struct {
-	AdbAddr string // ADB 服务器地址
-	Serial  string // 设备序列号
-	once      sync.Once
-	transportOnce sync.Once  
-    transport *http.Transport  // 复用
+	AdbAddr       string // ADB 服务器地址
+	Serial        string // 设备序列号
+	once          sync.Once
+	transportOnce sync.Once
+	transport     *http.Transport // 复用
 }
 type DirectDevice struct {
-    LocalPort int
-    once      sync.Once
-    transport *http.Transport
+	LocalPort int
+	once      sync.Once
+	transport *http.Transport
 }
 
 func (d *DirectDevice) CreateConnection(network string, port int) (net.Conn, error) {
-    return net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", d.LocalPort))
+	return net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", d.LocalPort))
 }
 
 // CreateConnection 建立到设备指定端口的 ADB 隧道连接
 // CreateConnection 建立新的 ADB 隧道（供 Transport.DialContext 使用）
 
 func (d *AdbTunnelDevice) CreateConnection(network string, port int) (net.Conn, error) {
-    return adb.CreateTunnel(d.AdbAddr, d.Serial, port)
+	return adb.CreateTunnel(d.AdbAddr, d.Serial, port)
 }
 func (d *DirectDevice) GetTransport(devicePort int) *http.Transport {
 	d.once.Do(func() {
@@ -69,34 +69,34 @@ func (d *DirectDevice) GetTransport(devicePort int) *http.Transport {
 	return d.transport
 }
 
-
 func (d *DirectDevice) Close() {
-    if d.transport != nil {
-        d.transport.CloseIdleConnections()
-    }
+	if d.transport != nil {
+		d.transport.CloseIdleConnections()
+	}
 }
+
 // GetTransport 返回复用的 http.Transport（懒初始化）
 func (d *AdbTunnelDevice) GetTransport(devicePort int) *http.Transport {
-    d.transportOnce.Do(func() {
-        d.transport = &http.Transport{
-            DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-                return d.CreateConnection("tcp", devicePort)
-            },
-            // 允许复用连接
-            DisableKeepAlives:   false,
-            MaxIdleConns:        4,
-            MaxIdleConnsPerHost: 4,
-            IdleConnTimeout:     60 * time.Second,
-        }
-    })
-    return d.transport
+	d.transportOnce.Do(func() {
+		d.transport = &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return d.CreateConnection("tcp", devicePort)
+			},
+			// 允许复用连接
+			DisableKeepAlives:   false,
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     60 * time.Second,
+		}
+	})
+	return d.transport
 }
 
 // Close 关闭连接池，释放所有空闲连接
 func (d *AdbTunnelDevice) Close() {
-    if d.transport != nil {
-        d.transport.CloseIdleConnections()
-    }
+	if d.transport != nil {
+		d.transport.CloseIdleConnections()
+	}
 }
 
 // HTTPResponse 封装 HTTP 响应数据

@@ -222,18 +222,18 @@ func (u *UiObject) Center(offset ...float64) (int, int, error) {
 // Click 点击 UI 元素
 // timeout: 等待元素出现的超时时间（秒），0 使用默认值
 func (u *UiObject) Click(timeout ...float64) error {
-    t := 0.0
-    if len(timeout) > 0 {
-        t = timeout[0]
-    }
-    if err := u.MustWait(t); err != nil {
-        return err
-    }
-    x, y, err := u.Center()
-    if err != nil {
-        return err
-    }
-    return u.device.FastClick(x, y)  // ← 改这里
+	t := 0.0
+	if len(timeout) > 0 {
+		t = timeout[0]
+	}
+	if err := u.MustWait(t); err != nil {
+		return err
+	}
+	x, y, err := u.Center()
+	if err != nil {
+		return err
+	}
+	return u.device.FastClick(x, y) // ← 改这里
 }
 
 // ClickWithOffset 带偏移量点击 UI 元素
@@ -251,7 +251,7 @@ func (u *UiObject) ClickWithOffset(xoff, yoff float64, timeout ...float64) error
 	if err != nil {
 		return err
 	}
-	return u.device.Click(float64(x), float64(y)) 
+	return u.device.Click(float64(x), float64(y))
 }
 
 // ClickExists 如果元素存在则点击，返回是否成功

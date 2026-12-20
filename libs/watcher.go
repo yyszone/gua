@@ -210,29 +210,29 @@ func (wc *WatchContext) runForever() {
 
 // runOnce 执行一次监控检查
 func (wc *WatchContext) runOnce() bool {
-    wc.mu.Lock()
-    conditions := make([]WatchCondition, len(wc.conditions))
-    copy(conditions, wc.conditions)
-    wc.mu.Unlock()  // ← 释放锁，HTTP 在锁外
+	wc.mu.Lock()
+	conditions := make([]WatchCondition, len(wc.conditions))
+	copy(conditions, wc.conditions)
+	wc.mu.Unlock() // ← 释放锁，HTTP 在锁外
 
-    for _, cond := range conditions {
-        allMatched := true
-        for _, sel := range cond.Selectors {
-            exists, err := wc.device.Exists(sel)
-            if err != nil || !exists {
-                allMatched = false
-                break
-            }
-        }
-        if allMatched {
-            cond.Callback(wc.device)
-            wc.mu.Lock()
-            wc.triggerTime = time.Now()
-            wc.mu.Unlock()
-            return true
-        }
-    }
-    return false
+	for _, cond := range conditions {
+		allMatched := true
+		for _, sel := range cond.Selectors {
+			exists, err := wc.device.Exists(sel)
+			if err != nil || !exists {
+				allMatched = false
+				break
+			}
+		}
+		if allMatched {
+			cond.Callback(wc.device)
+			wc.mu.Lock()
+			wc.triggerTime = time.Now()
+			wc.mu.Unlock()
+			return true
+		}
+	}
+	return false
 }
 
 // WaitStable 等待直到监控不再触发（稳定状态）

@@ -6,15 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/yyszone/gua/adb"
+	"github.com/yyszone/gua/services"
 	"log"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"regexp"
-	"strconv" 
-	"github.com/yyszone/gua/adb"
-	"github.com/yyszone/gua/services"
 )
 
 // ---------- Device：核心设备客户端 ----------
@@ -46,11 +46,11 @@ type Device struct {
 
 	// 窗口尺寸缓存
 	windowSizeCache [2]int
-	
-	infoCache     map[string]interface{}
-    infoCacheTime time.Time
-    infoCacheMu   sync.RWMutex
-	 noRawScreenshot bool // 标记服务端是否不支持 /screenshot 路由
+
+	infoCache       map[string]interface{}
+	infoCacheTime   time.Time
+	infoCacheMu     sync.RWMutex
+	noRawScreenshot bool // 标记服务端是否不支持 /screenshot 路由
 }
 
 // NewDevice 创建一个新的 Device 客户端并启动 UIAutomator2 服务
@@ -64,62 +64,61 @@ type Device struct {
 //  2. 启动 UIAutomator2 服务
 //  3. 等待服务就绪
 func NewDevice(serial string, addr ...string) (*Device, error) {
-    a := DefaultADBAddr
-    if len(addr) > 0 && addr[0] != "" {
-        a = addr[0]
-    }
+	a := DefaultADBAddr
+	if len(addr) > 0 && addr[0] != "" {
+		a = addr[0]
+	}
 
-    // adb forward 本地 9009 → 设备 9008
-    // 👉 【核心修改】将固定的 9009 修改为动态端口计算
-    localPort := getUniqueLocalPort(serial) 
-    if err := adb.ForwardPort(a, serial, localPort, DeviceServerPort); err != nil {
-        // forward 失败则回退到 ADB 隧道
-        log.Printf("adb forward 失败，回退到隧道模式: %v", err)
-        return newDeviceWithTunnel(a, serial)
-    }
+	// adb forward 本地 9009 → 设备 9008
+	// 👉 【核心修改】将固定的 9009 修改为动态端口计算
+	localPort := getUniqueLocalPort(serial)
+	if err := adb.ForwardPort(a, serial, localPort, DeviceServerPort); err != nil {
+		// forward 失败则回退到 ADB 隧道
+		log.Printf("adb forward 失败，回退到隧道模式: %v", err)
+		return newDeviceWithTunnel(a, serial)
+	}
 
-    dev := &DirectDevice{LocalPort: localPort}
-    d := &Device{
-        addr:       a,
-        serial:     serial,
-        serverPort: DeviceServerPort,
-        dev:        dev,
-        settings:   NewSettings(),
-    }
-    d.jsonrpc = NewJsonRpcWrapper(func(method string, params interface{}, timeout float64) (json.RawMessage, error) {
-        return d.jsonrpcCall(method, params, timeout)
-    })
+	dev := &DirectDevice{LocalPort: localPort}
+	d := &Device{
+		addr:       a,
+		serial:     serial,
+		serverPort: DeviceServerPort,
+		dev:        dev,
+		settings:   NewSettings(),
+	}
+	d.jsonrpc = NewJsonRpcWrapper(func(method string, params interface{}, timeout float64) (json.RawMessage, error) {
+		return d.jsonrpcCall(method, params, timeout)
+	})
 
-    if err := services.InstallServiceJar(a, serial, false); err != nil {
-        return nil, fmt.Errorf("安装 u2.jar 失败: %w", err)
-    }
-    if err := d.StartUiautomator(); err != nil {
-        return nil, err
-    }
-    return d, nil
+	if err := services.InstallServiceJar(a, serial, false); err != nil {
+		return nil, fmt.Errorf("安装 u2.jar 失败: %w", err)
+	}
+	if err := d.StartUiautomator(); err != nil {
+		return nil, err
+	}
+	return d, nil
 }
-
 
 // newDeviceWithTunnel 回退方案：使用 ADB 隧道
 func newDeviceWithTunnel(a, serial string) (*Device, error) {
-    dev := &AdbTunnelDevice{AdbAddr: a, Serial: serial}
-    d := &Device{
-        addr:       a,
-        serial:     serial,
-        serverPort: DeviceServerPort,
-        dev:        dev,
-        settings:   NewSettings(),
-    }
-    d.jsonrpc = NewJsonRpcWrapper(func(method string, params interface{}, timeout float64) (json.RawMessage, error) {
-        return d.jsonrpcCall(method, params, timeout)
-    })
-    if err := services.InstallServiceJar(a, serial, false); err != nil {
-        return nil, fmt.Errorf("安装 u2.jar 失败: %w", err)
-    }
-    if err := d.StartUiautomator(); err != nil {
-        return nil, err
-    }
-    return d, nil
+	dev := &AdbTunnelDevice{AdbAddr: a, Serial: serial}
+	d := &Device{
+		addr:       a,
+		serial:     serial,
+		serverPort: DeviceServerPort,
+		dev:        dev,
+		settings:   NewSettings(),
+	}
+	d.jsonrpc = NewJsonRpcWrapper(func(method string, params interface{}, timeout float64) (json.RawMessage, error) {
+		return d.jsonrpcCall(method, params, timeout)
+	})
+	if err := services.InstallServiceJar(a, serial, false); err != nil {
+		return nil, fmt.Errorf("安装 u2.jar 失败: %w", err)
+	}
+	if err := d.StartUiautomator(); err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
 // NewDeviceWithoutStart 创建 Device 但不自动启动 UIAutomator2 服务
@@ -213,14 +212,15 @@ func (d *Device) StopUiautomator() {
 // Close 关闭设备连接，停止 UIAutomator2 服务
 // ADB 隧道方案无需额外的端口清理
 func (d *Device) Close() {
-    d.StopUiautomator()
-    switch td := d.dev.(type) {
-    case *AdbTunnelDevice:
-        td.Close()
-    case *DirectDevice:
-        td.Close()
-    }
+	d.StopUiautomator()
+	switch td := d.dev.(type) {
+	case *AdbTunnelDevice:
+		td.Close()
+	case *DirectDevice:
+		td.Close()
+	}
 }
+
 // ResetUiautomator 重启 UIAutomator2 服务
 func (d *Device) ResetUiautomator() error {
 	d.StopUiautomator()
@@ -244,6 +244,7 @@ func (d *Device) checkAlive() bool {
 	_, err = JsonRpcCall(ctx, d.dev, d.serverPort, "deviceInfo", nil, 3.0, false)
 	return err == nil
 }
+
 // launchAndWait 启动 UIAutomator2 进程并等待就绪
 func (d *Device) launchAndWait() error {
 	// 通过 ADB shell 启动 UIAutomator2
@@ -402,50 +403,50 @@ func (d *Device) Shell(cmdArgs ...string) (*ShellResponse, error) {
 
 // Info 获取设备的 UI 信息（通过 JSON-RPC deviceInfo）
 func (d *Device) Info() (map[string]interface{}, error) {
-    d.infoCacheMu.RLock()
-    if d.infoCache != nil && time.Since(d.infoCacheTime) < 2*time.Second {
-        defer d.infoCacheMu.RUnlock()
-        return d.infoCache, nil
-    }
-    d.infoCacheMu.RUnlock()
+	d.infoCacheMu.RLock()
+	if d.infoCache != nil && time.Since(d.infoCacheTime) < 2*time.Second {
+		defer d.infoCacheMu.RUnlock()
+		return d.infoCache, nil
+	}
+	d.infoCacheMu.RUnlock()
 
-    raw, err := d.jsonrpc.Call("deviceInfo", nil, 10)
-    if err != nil {
-        return nil, err
-    }
-    var info map[string]interface{}
-    if err := json.Unmarshal(raw, &info); err != nil {
-        return nil, err
-    }
+	raw, err := d.jsonrpc.Call("deviceInfo", nil, 10)
+	if err != nil {
+		return nil, err
+	}
+	var info map[string]interface{}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return nil, err
+	}
 
-    d.infoCacheMu.Lock()
-    d.infoCache = info
-    d.infoCacheTime = time.Now()
-    d.infoCacheMu.Unlock()
+	d.infoCacheMu.Lock()
+	d.infoCache = info
+	d.infoCacheTime = time.Now()
+	d.infoCacheMu.Unlock()
 
-    return info, nil
+	return info, nil
 }
 
 // 并发 Exists 检查
 func (d *Device) ExistsAny(paramsList []map[string]interface{}) (int, bool) {
-    type result struct {
-        idx    int
-        exists bool
-    }
-    ch := make(chan result, len(paramsList))
-    for i, p := range paramsList {
-        go func(idx int, params map[string]interface{}) {
-            exists, _ := d.Exists(params)
-            ch <- result{idx, exists}
-        }(i, p)
-    }
-    for range paramsList {
-        r := <-ch
-        if r.exists {
-            return r.idx, true
-        }
-    }
-    return -1, false
+	type result struct {
+		idx    int
+		exists bool
+	}
+	ch := make(chan result, len(paramsList))
+	for i, p := range paramsList {
+		go func(idx int, params map[string]interface{}) {
+			exists, _ := d.Exists(params)
+			ch <- result{idx, exists}
+		}(i, p)
+	}
+	for range paramsList {
+		r := <-ch
+		if r.exists {
+			return r.idx, true
+		}
+	}
+	return -1, false
 }
 
 // 在 device.go 加一个快速点击方法，不等 UI 稳定
@@ -474,18 +475,18 @@ func (d *Device) FastPress(keyCode int) error {
 
 // DeviceInfo 获取设备的硬件信息（通过 getprop）
 func (d *Device) DeviceInfo() (map[string]interface{}, error) {
-    props, err := adb.GetProp(d.addr, d.serial)
-    if err != nil {
-        return nil, err
-    }
-    return map[string]interface{}{
-        "serial":  props["ro.serialno"],
-        "sdk":     props["ro.build.version.sdk"],
-        "brand":   props["ro.product.brand"],
-        "model":   props["ro.product.model"],
-        "arch":    props["ro.product.cpu.abi"],
-        "version": props["ro.build.version.release"],
-    }, nil
+	props, err := adb.GetProp(d.addr, d.serial)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"serial":  props["ro.serialno"],
+		"sdk":     props["ro.build.version.sdk"],
+		"brand":   props["ro.product.brand"],
+		"model":   props["ro.product.model"],
+		"arch":    props["ro.product.cpu.abi"],
+		"version": props["ro.build.version.release"],
+	}, nil
 }
 
 // WindowSize 获取设备屏幕尺寸（宽, 高）
@@ -498,7 +499,7 @@ func (d *Device) WindowSize() (int, int, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	
+
 	w := int(info["displayWidth"].(float64))
 	h := int(info["displayHeight"].(float64))
 	d.windowSizeCache = [2]int{w, h}
@@ -524,7 +525,7 @@ func (d *Device) GetPhysicalSize() (int, int, error) {
 		// 某些系统可能输出 "Override size: ..."
 		_, err = fmt.Sscanf(strings.TrimSpace(res.Output), "Override size: %dx%d", &w, &h)
 	}
-	
+
 	if w == 0 || h == 0 {
 		return 0, 0, fmt.Errorf("无法解析物理分辨率: %s", res.Output)
 	}
@@ -587,7 +588,7 @@ func (d *Device) DoubleClick(x, y int, duration float64) error {
 	}
 	time.Sleep(time.Duration(duration * float64(time.Second)))
 	// 第二次点击
-	return d.Click(float64(x), float64(y)) 
+	return d.Click(float64(x), float64(y))
 }
 
 // LongClick 长按屏幕坐标
@@ -721,7 +722,6 @@ func (d *Device) Screenshot() ([]byte, error) {
 
 	return base64.StdEncoding.DecodeString(base64Data)
 }
-
 
 // ---------- 层级转储 ----------
 
@@ -995,6 +995,7 @@ func (d *Device) AppStart(packageName string, activity string, stop bool) error 
 
 	return nil
 }
+
 // resolveMainActivity 辅助函数：免 monkey 高速解析主 Activity
 func (d *Device) resolveMainActivity(pkg string) string {
 	// 通道 1：Android 7.0+ 最快的 cmd package 解析
@@ -1047,64 +1048,65 @@ func (d *Device) AppUninstall(packageName string) (bool, error) {
 var reActivityComponent = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9_.]+)/([\.a-zA-Z][a-zA-Z0-9_./\$]+)`)
 
 func (d *Device) AppCurrent() (string, error) {
-    candidates := [][]string{
-        {"dumpsys", "activity", "activities", "|", "grep", "topResumedActivity"},
-        {"dumpsys", "activity", "activities", "|", "grep", "mResumedActivity"},
-        {"dumpsys", "window", "windows", "|", "grep", "mCurrentFocus"},
-        {"dumpsys", "window", "windows", "|", "grep", "mFocusedApp"},
-    }
-    for _, args := range candidates {
-        resp, err := d.Shell(args...)
-        if err != nil {
-            continue
-        }
-        line := strings.TrimSpace(strings.SplitN(resp.Output, "\n", 2)[0])
-        if line == "" {
-            continue
-        }
-        if m := reActivityComponent.FindStringSubmatch(line); m != nil {
-            return m[1], nil
-        }
-    }
-    // 全量兜底（不依赖 grep，最兼容）
-    resp, err := d.Shell("dumpsys", "activity", "activities")
-    if err == nil {
-        for _, line := range strings.Split(resp.Output, "\n") {
-            line = strings.TrimSpace(line)
-            if strings.Contains(line, "ActivityRecord") {
-                if m := reActivityComponent.FindStringSubmatch(line); m != nil {
-                    return m[1], nil
-                }
-            }
-        }
-    }
-    return "", &DeviceError{Message: "无法获取前台应用信息"}
+	candidates := [][]string{
+		{"dumpsys", "activity", "activities", "|", "grep", "topResumedActivity"},
+		{"dumpsys", "activity", "activities", "|", "grep", "mResumedActivity"},
+		{"dumpsys", "window", "windows", "|", "grep", "mCurrentFocus"},
+		{"dumpsys", "window", "windows", "|", "grep", "mFocusedApp"},
+	}
+	for _, args := range candidates {
+		resp, err := d.Shell(args...)
+		if err != nil {
+			continue
+		}
+		line := strings.TrimSpace(strings.SplitN(resp.Output, "\n", 2)[0])
+		if line == "" {
+			continue
+		}
+		if m := reActivityComponent.FindStringSubmatch(line); m != nil {
+			return m[1], nil
+		}
+	}
+	// 全量兜底（不依赖 grep，最兼容）
+	resp, err := d.Shell("dumpsys", "activity", "activities")
+	if err == nil {
+		for _, line := range strings.Split(resp.Output, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.Contains(line, "ActivityRecord") {
+				if m := reActivityComponent.FindStringSubmatch(line); m != nil {
+					return m[1], nil
+				}
+			}
+		}
+	}
+	return "", &DeviceError{Message: "无法获取前台应用信息"}
 }
 
 func (d *Device) AppWait(packageName string, timeout float64, front bool) (int, error) {
-    if timeout <= 0 {
-        timeout = 20.0
-    }
-    deadline := time.Now().Add(time.Duration(timeout * float64(time.Second)))
-    for time.Now().Before(deadline) {
-        if front {
-            pkg, err := d.AppCurrent()
-            if err == nil && pkg == packageName {
-                pid := d.pidOfApp(packageName)
-                if pid > 0 {
-                    return pid, nil
-                }
-            }
-        } else {
-            pid := d.pidOfApp(packageName)
-            if pid > 0 {
-                return pid, nil
-            }
-        }
-        time.Sleep(1 * time.Second)
-    }
-    return 0, nil
+	if timeout <= 0 {
+		timeout = 20.0
+	}
+	deadline := time.Now().Add(time.Duration(timeout * float64(time.Second)))
+	for time.Now().Before(deadline) {
+		if front {
+			pkg, err := d.AppCurrent()
+			if err == nil && pkg == packageName {
+				pid := d.pidOfApp(packageName)
+				if pid > 0 {
+					return pid, nil
+				}
+			}
+		} else {
+			pid := d.pidOfApp(packageName)
+			if pid > 0 {
+				return pid, nil
+			}
+		}
+		time.Sleep(1 * time.Second)
+	}
+	return 0, nil
 }
+
 // pidOfApp 获取应用的进程 ID
 func (d *Device) pidOfApp(packageName string) int {
 	resp, err := d.Shell("ps", "-A")

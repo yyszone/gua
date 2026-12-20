@@ -131,10 +131,10 @@ func (d *Device) findImageAndroid(
 	}
 
 	if !result.Found {
-		log.Printf(
-			"[Gua FindImage] engine=android device=%s found=false capture=%dms match=%dms total=%dms",
-			d.serial, result.CaptureMS, result.MatchMS, result.TotalMS,
-		)
+		// log.Printf(
+		// 	"[Gua FindImage] engine=android device=%s found=false capture=%dms match=%dms total=%dms",
+		// 	d.serial, result.CaptureMS, result.MatchMS, result.TotalMS,
+		// )
 		return -1, -1, -1, "", 0, nil
 	}
 
@@ -145,11 +145,11 @@ func (d *Device) findImageAndroid(
 		y /= float64(result.Height)
 	}
 
-	log.Printf(
-		"[Gua FindImage] engine=android device=%s file=%s score=%.4f capture=%dms match=%dms total=%dms",
-		d.serial, result.Path, result.Score,
-		result.CaptureMS, result.MatchMS, result.TotalMS,
-	)
+	// log.Printf(
+	// 	"[Gua FindImage] engine=android device=%s file=%s score=%.4f capture=%dms match=%dms total=%dms",
+	// 	d.serial, result.Path, result.Score,
+	// 	result.CaptureMS, result.MatchMS, result.TotalMS,
+	// )
 
 	return x, y, result.NameIndex, result.Path, result.Score, nil
 }
@@ -212,10 +212,10 @@ func (d *Device) findImageMultiAndroid(
 		})
 	}
 
-	log.Printf(
-		"[Gua FindImageMulti] engine=android device=%s points=%d capture=%dms match=%dms total=%dms",
-		d.serial, len(points), result.CaptureMS, result.MatchMS, result.TotalMS,
-	)
+	// log.Printf(
+	// 	"[Gua FindImageMulti] engine=android device=%s points=%d capture=%dms match=%dms total=%dms",
+	// 	d.serial, len(points), result.CaptureMS, result.MatchMS, result.TotalMS,
+	// )
 
 	return points, nil
 }
