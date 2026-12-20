@@ -328,6 +328,123 @@ func (d *Device) markAndroidVisionNotReady() {
 	state.mu.Unlock()
 }
 
+// androidVisionFindPIDsScript 返回手机端 VisionMain 进程的真实 PID。
+// 不能使用 $!：它可能是后台 Shell 或子 Shell 的 PID。
+func androidVisionFindPIDsScript() string {
+	return `
+for p in $(pidof app_process 2>/dev/null); do
+    cmd=$(tr '\000' ' ' < /proc/$p/cmdline 2>/dev/null)
+    case "$cmd" in
+        *com.yyszone.gouiavision.cli.VisionMain*)
+            echo "$p"
+            ;;
+    esac
+done
+`
+}
+
+// androidVisionStopCommand 只终止当前手机上的 GouiaVision 服务。
+func androidVisionStopCommand() string {
+	return `
+BASE='` + androidVisionRemoteBase + `'
+PIDFILE="$BASE/server.pid"
+
+find_vision_pids() {
+    for p in $(pidof app_process 2>/dev/null); do
+        cmd=$(tr '\000' ' ' < /proc/$p/cmdline 2>/dev/null)
+        case "$cmd" in
+            *com.yyszone.gouiavision.cli.VisionMain*)
+                echo "$p"
+                ;;
+        esac
+    done
+}
+
+for p in $(find_vision_pids); do
+    kill "$p" 2>/dev/null || true
+done
+
+i=0
+while [ "$i" -lt 20 ]; do
+    pids=$(find_vision_pids)
+    [ -z "$pids" ] && break
+    sleep 0.1
+    i=$((i + 1))
+done
+
+for p in $(find_vision_pids); do
+    kill -9 "$p" 2>/dev/null || true
+done
+
+rm -f "$PIDFILE"
+`
+}
+
+// androidVisionStartCommand 启动服务，并记录真实 app_process PID。
+func androidVisionStartCommand() string {
+	return `
+BASE='` + androidVisionRemoteBase + `'
+JAR="$BASE/GouiaVision.jar"
+TEMPLATES="$BASE/find_pic"
+PIDFILE="$BASE/server.pid"
+LOGFILE="$BASE/server.log"
+
+find_vision_pids() {
+    for p in $(pidof app_process 2>/dev/null); do
+        cmd=$(tr '\000' ' ' < /proc/$p/cmdline 2>/dev/null)
+        case "$cmd" in
+            *com.yyszone.gouiavision.cli.VisionMain*)
+                echo "$p"
+                ;;
+        esac
+    done
+}
+
+mkdir -p "$BASE" || exit 1
+
+# 如果服务已经存在，直接修正 PID 文件，不重复启动。
+pids=$(find_vision_pids)
+if [ -n "$pids" ]; then
+    pid=$(echo "$pids" | head -n 1)
+    echo "$pid" > "$PIDFILE"
+    echo "VisionMain already running, pid=$pid"
+    exit 0
+fi
+
+rm -f "$PIDFILE"
+: > "$LOGFILE"
+
+# 后台启动；日志重定向到文件，避免丢失 Java 异常。
+# 直接后台启动 app_process，不额外创建子 Shell。
+CLASSPATH="$JAR" app_process /system/bin \
+    com.yyszone.gouiavision.cli.VisionMain \
+    --server \
+    --templates "$TEMPLATES" \
+    --port 18777 \
+    </dev/null >>"$LOGFILE" 2>&1 &
+
+# 等待真正的 app_process 出现，而不是记录 $!。
+i=0
+while [ "$i" -lt 40 ]; do
+    pids=$(find_vision_pids)
+    if [ -n "$pids" ]; then
+        pid=$(echo "$pids" | head -n 1)
+        echo "$pid" > "$PIDFILE"
+        echo "VisionMain started, pid=$pid"
+        exit 0
+    fi
+
+    sleep 0.25
+    i=$((i + 1))
+done
+
+echo "VisionMain process did not start"
+echo "========== server.log =========="
+cat "$LOGFILE" 2>/dev/null
+exit 1
+`
+}
+
 func (d *Device) ensureAndroidVision() (*androidVisionDeviceState, error) {
 	state, err := androidVisionGetState(d)
 	if err != nil {
@@ -409,23 +526,39 @@ func (d *Device) ensureAndroidVision() (*androidVisionDeviceState, error) {
 	}
 
 	if !state.ready {
-		command := "CLASSPATH=" +
-			androidVisionRemoteBase +
-			"/GouiaVision.jar app_process /system/bin " +
-			"com.yyszone.gouiavision.cli.VisionMain --server --templates " +
-			androidVisionRemoteBase +
-			"/find_pic --port " +
-			strconv.Itoa(androidVisionRemotePort) +
-			" </dev/null >/dev/null 2>&1 & echo $! > " +
-			androidVisionRemoteBase +
-			"/server.pid"
-
+		// 先检查并清理异常残留的 VisionMain，避免旧服务占用端口。
 		if err := d.androidADBOK(
-			ctx, "shell", "sh", "-c", command,
+			ctx,
+			"shell", "sh", "-c",
+			androidVisionStopCommand(),
 		); err != nil {
-			return nil, fmt.Errorf("启动手机识图服务失败: %w", err)
+			return nil, fmt.Errorf(
+				"清理旧手机识图服务失败: %w",
+				err,
+			)
 		}
 
+		// 启动服务，并在手机端记录真正的 app_process PID。
+		output, err := d.androidADB(
+			ctx,
+			"shell", "sh", "-c",
+			androidVisionStartCommand(),
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"启动手机识图服务失败: %w; 输出: %s",
+				err,
+				strings.TrimSpace(output),
+			)
+		}
+
+		log.Printf(
+			"[GouiaVision] device=%s process=%s",
+			d.serial,
+			strings.TrimSpace(output),
+		)
+
+		// TCP health 检查通过后，才标记为 ready。
 		deadline := time.Now().Add(12 * time.Second)
 
 		for time.Now().Before(deadline) {
@@ -439,18 +572,26 @@ func (d *Device) ensureAndroidVision() (*androidVisionDeviceState, error) {
 		}
 
 		if !state.ready {
-			return nil, fmt.Errorf(
-				"手机识图服务启动超时，设备=%s；请检查 JAR、app_process 和 Android 日志",
+			// 健康检查失败时保留 server.log，方便定位 Java 异常。
+			log.Printf(
+				"[GouiaVision] device=%s health timeout; check %s/server.log",
 				d.serial,
+				androidVisionRemoteBase,
+			)
+
+			return nil, fmt.Errorf(
+				"手机识图服务启动超时，设备=%s；请检查手机端 %s/server.log",
+				d.serial,
+				androidVisionRemoteBase,
 			)
 		}
 
 		log.Printf(
 			"[GouiaVision] device=%s service ready port=%d",
-			d.serial, state.localPort,
+			d.serial,
+			state.localPort,
 		)
 	}
-
 	return state, nil
 }
 
@@ -506,16 +647,15 @@ func (d *Device) androidVisionSync(ctx context.Context) error {
 		return err
 	}
 
-	// JAR 更新后关闭旧服务。
-	_, _ = d.androidADB(
+	// JAR 更新后，按真实进程命令行终止旧服务。
+	// 不再依赖 server.pid，因为旧版本记录的可能是 Shell PID。
+	if err := d.androidADBOK(
 		ctx,
 		"shell", "sh", "-c",
-		"if [ -f "+androidVisionRemoteBase+
-			"/server.pid ]; then kill \"$(cat "+
-			androidVisionRemoteBase+
-			"/server.pid)\" 2>/dev/null || true; rm -f "+
-			androidVisionRemoteBase+"/server.pid; fi",
-	)
+		androidVisionStopCommand(),
+	); err != nil {
+		return fmt.Errorf("停止旧手机识图服务失败: %w", err)
+	}
 
 	localDir := GetImageTemplateDir()
 
