@@ -407,7 +407,7 @@ func (d *Device) ensureAndroidVision() (*androidVisionDeviceState, error) {
 		}
 		state.localPort = port
 		state.forwarded = true
-		log.Printf("[GouiaVision] device=%s dynamic_port=%d", d.serial, port)
+		// log.Printf("[GouiaVision] device=%s dynamic_port=%d", d.serial, port)
 	}
 
 	if state.ready {
@@ -419,7 +419,7 @@ func (d *Device) ensureAndroidVision() (*androidVisionDeviceState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("启动/复用手机识图服务失败: %w; output=%s", err, strings.TrimSpace(output))
 	}
-	log.Printf("[GouiaVision] device=%s process=%s", d.serial, strings.TrimSpace(output))
+	// log.Printf("[GouiaVision] device=%s process=%s", d.serial, strings.TrimSpace(output))
 
 	// 只在首次启动或明确失效恢复时等待就绪；不做每 30 秒的主动健康探测。
 	deadline := time.Now().Add(androidVisionStartupTimeout)
@@ -504,7 +504,7 @@ func (d *Device) androidVisionSync(ctx context.Context) error {
 	if err := d.androidADBOK(ctx, "shell", androidVisionStopCommand()); err != nil {
 		return fmt.Errorf("停止旧手机识图服务失败: %w", err)
 	}
-	log.Printf("[GouiaVision] device=%s JAR 和模板已同步", d.serial)
+	// log.Printf("[GouiaVision] device=%s JAR 和模板已同步", d.serial)
 	return nil
 }
 
