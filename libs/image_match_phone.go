@@ -179,76 +179,70 @@ func (d *Device) androidVisionRequest(payload, out interface{}) error {
 		return fmt.Errorf("Android Vision 初始化失败，设备=%s: %w", d.serial, err)
 	}
 
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	send := func() error {
 		if state.conn == nil {
 			if err := d.androidVisionDial(state); err != nil {
-				lastErr = err
-				continue
+				return err
 			}
 		}
 		if err := state.conn.SetDeadline(time.Now().Add(androidVisionRequestTimeout)); err != nil {
-			lastErr = fmt.Errorf("设置 Vision TCP deadline 失败: %w", err)
 			d.androidVisionCloseConn(state)
-			continue
+			return fmt.Errorf("设置 Vision TCP deadline 失败: %w", err)
 		}
 		if err := json.NewEncoder(state.conn).Encode(payload); err != nil {
-			lastErr = fmt.Errorf("发送 Vision 请求失败: %w", err)
 			d.androidVisionCloseConn(state)
-			continue
+			return fmt.Errorf("发送 Vision 请求失败: %w", err)
 		}
 		line, err := state.reader.ReadBytes('\n')
 		if err != nil {
-			lastErr = fmt.Errorf("读取 Vision 响应失败: %w", err)
 			d.androidVisionCloseConn(state)
-			continue
+			return fmt.Errorf("读取 Vision 响应失败: %w", err)
 		}
 		if len(bytes.TrimSpace(line)) == 0 {
-			lastErr = errors.New("手机 Vision 返回空响应")
 			d.androidVisionCloseConn(state)
-			continue
+			return errors.New("手机 Vision 返回空响应")
 		}
 		if err := json.Unmarshal(line, out); err != nil {
-			lastErr = fmt.Errorf("解析手机识图 JSON 失败: %w; response=%s", err, strings.TrimSpace(string(line)))
 			d.androidVisionCloseConn(state)
-			return lastErr
+			return fmt.Errorf("解析手机识图 JSON 失败: %w; response=%s", err, strings.TrimSpace(string(line)))
 		}
 		_ = state.conn.SetDeadline(time.Time{})
 		return nil
 	}
 
-	// 连接连续失败后，尝试通过幂等启动脚本恢复服务。
-	// 启动脚本发现旧进程仍在时只复用，不会杀掉它。
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := send(); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+
+	// 手机重启或服务异常：废弃旧 TCP 连接和 forward 状态。
+	oldPort := state.localPort
+	d.androidVisionCloseConn(state)
+
 	state.mu.Lock()
 	state.ready = false
+	state.forwarded = false
+	state.localPort = 0
 	state.mu.Unlock()
+
+	if oldPort > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = d.androidADB(ctx, "forward", "--remove", "tcp:"+strconv.Itoa(oldPort))
+		cancel()
+	}
+
+	log.Printf("[GouiaVision] device=%s 识图连接失效，正在自动恢复，旧端口=%d，原因=%v", d.serial, oldPort, lastErr)
+
 	if _, err := d.ensureAndroidVision(); err != nil {
-		if lastErr != nil {
-			return fmt.Errorf("Vision 请求失败: %v；服务恢复失败: %w", lastErr, err)
-		}
-		return err
+		return fmt.Errorf("Vision 请求失败: %v；服务恢复失败: %w", lastErr, err)
 	}
-	if err := d.androidVisionDial(state); err != nil {
-		return fmt.Errorf("Vision 请求失败: %v；重新连接失败: %w", lastErr, err)
+	if err := send(); err != nil {
+		return fmt.Errorf("Vision 请求失败: %v；自动恢复后仍然失败: %w", lastErr, err)
 	}
-	if err := state.conn.SetDeadline(time.Now().Add(androidVisionRequestTimeout)); err != nil {
-		d.androidVisionCloseConn(state)
-		return fmt.Errorf("恢复连接设置 deadline 失败: %w", err)
-	}
-	if err := json.NewEncoder(state.conn).Encode(payload); err != nil {
-		d.androidVisionCloseConn(state)
-		return fmt.Errorf("恢复连接发送请求失败: %w", err)
-	}
-	line, err := state.reader.ReadBytes('\n')
-	if err != nil {
-		d.androidVisionCloseConn(state)
-		return fmt.Errorf("恢复连接读取响应失败: %w", err)
-	}
-	if err := json.Unmarshal(line, out); err != nil {
-		d.androidVisionCloseConn(state)
-		return fmt.Errorf("恢复连接解析响应失败: %w; response=%s", err, strings.TrimSpace(string(line)))
-	}
-	_ = state.conn.SetDeadline(time.Time{})
 	return nil
 }
 

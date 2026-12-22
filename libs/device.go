@@ -452,9 +452,27 @@ func (d *Device) ExistsAny(paramsList []map[string]interface{}) (int, bool) {
 // 在 device.go 加一个快速点击方法，不等 UI 稳定
 // FastClick 内存直通点击：走已建立的 HTTP Keep-Alive 长连接，从 50ms 降至 3ms
 func (d *Device) FastClick(x, y int) error {
-	// 调用 U2 原生 click，无需等待 UI 空闲
 	_, err := d.jsonrpc.Call("click", []interface{}{x, y})
-	return err
+	if err == nil {
+		return nil
+	}
+
+	log.Printf("[FastClick] U2 点击失败，尝试 ADB 兜底: device=%s x=%d y=%d err=%v",
+		d.serial, x, y, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	out, adbErr := d.androidADB(ctx, "shell", "input", "tap",
+		strconv.Itoa(x), strconv.Itoa(y))
+	if adbErr != nil {
+		return fmt.Errorf("U2 点击失败: %v；ADB 兜底也失败: %v；输出: %s",
+			err, adbErr, strings.TrimSpace(string(out)))
+	}
+
+	log.Printf("[FastClick] ADB 兜底点击成功: device=%s x=%d y=%d",
+		d.serial, x, y)
+	return nil
 }
 
 // FastSwipe 内存直通滑动：避免频繁创建 ADB 短连接

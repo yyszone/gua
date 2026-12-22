@@ -521,7 +521,12 @@ func TestImageMatchPerformance(t *testing.T) {
 	// --------------------------------------------------------
 	// 1. 读取测试参数
 	// --------------------------------------------------------
-
+	if strings.TrimSpace(os.Getenv("GOUIA_TEST_TARGETS")) == "" {
+		t.Skip("跳过图像性能测试：未设置 GOUIA_TEST_TARGETS")
+	}
+	if strings.TrimSpace(os.Getenv("GOUIA_TEST_TEMPLATE_DIR")) == "" {
+		t.Skip("跳过图像性能测试：未设置 GOUIA_TEST_TEMPLATE_DIR")
+	}
 	count := perfEnvInt("GOUIA_TEST_COUNT", 0)
 	duration := perfEnvDuration("GOUIA_TEST_DURATION", 30*time.Second)
 	threshold := perfEnvFloat("GOUIA_TEST_THRESHOLD", 0.8)
