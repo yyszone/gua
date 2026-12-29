@@ -2,10 +2,7 @@ module github.com/yyszone/gua
 
 go 1.25.1
 
-require (
-	github.com/antchfx/xmlquery v1.5.1
-	github.com/yyszone/gouiaocr v1.3.3
-)
+require github.com/antchfx/xmlquery v1.5.1
 
 require (
 	github.com/antchfx/xpath v1.3.6 // indirect

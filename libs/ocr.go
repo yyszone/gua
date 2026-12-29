@@ -1,13 +1,17 @@
 // Package libs provides Gouia's Device.OCR compatibility API backed by
-// github.com/yyszone/gouiaocr's persistent ncnn worker.
+// the bundled persistent ncnn worker runtime.
 //
 // Keep this file instead of the old tesseract_ocr.go. Do not keep both files,
 // because they declare the same OCR API and cache symbols.
 package libs
 
 import (
+	"archive/tar"
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -15,18 +19,16 @@ import (
 	"image/color"
 	_ "image/jpeg"
 	"image/png"
+	"io"
 	"log"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/yyszone/gouiaocr/adapter"
-	gouiaocr "github.com/yyszone/gouiaocr/ocr"
 )
 
 const (
@@ -44,35 +46,19 @@ const (
 // When GouiaOCR is pinned in go.mod, this normally returns e.g. "v1.3.3".
 // For a local replace with no semantic version, it returns "devel (local replace)".
 func GouiaOCRVersion() string {
-	const modulePath = "github.com/yyszone/gouiaocr"
-
-	info, ok := debug.ReadBuildInfo()
-	if !ok || info == nil {
-		return "unknown"
+	worker := findOCRWorker()
+	if worker == "" {
+		return "external-runtime (not found)"
 	}
-
-	for _, dep := range info.Deps {
-		if dep.Path != modulePath {
-			continue
-		}
-
-		version := strings.TrimSpace(dep.Version)
-		if version != "" && version != "(devel)" {
-			return version
-		}
-		if dep.Replace != nil {
-			if v := strings.TrimSpace(dep.Replace.Version); v != "" {
-				return v
-			}
-			return "devel (local replace)"
-		}
-		if version != "" {
-			return version
-		}
-		return "unknown"
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(worker), "VERSION"))
+	if err != nil {
+		return "external-runtime"
 	}
-
-	return "not linked"
+	version := strings.TrimSpace(string(data))
+	if version == "" {
+		return "external-runtime"
+	}
+	return version
 }
 
 // OCROptions keeps the old Gouia/Tesseract call signature so existing tasks
@@ -148,7 +134,7 @@ type ocrCacheEntry struct {
 
 var (
 	// One long-lived service/worker is shared by all Device instances.
-	ocrService       *adapter.Service
+	ocrService       *ocrWorkerService
 	ocrServiceMu     sync.Mutex
 	ocrServiceLifeMu sync.RWMutex
 
@@ -197,20 +183,20 @@ func CloseGouiaOCR() error {
 
 // getGouiaOCRLocked returns the shared service. The caller must hold
 // ocrServiceLifeMu.RLock or ocrServiceLifeMu.Lock.
-func getGouiaOCRLocked() (*adapter.Service, bool, error) {
+func getGouiaOCRLocked() (*ocrWorkerService, bool, error) {
 	ocrServiceMu.Lock()
 	defer ocrServiceMu.Unlock()
 
 	if ocrService != nil {
 		return ocrService, false, nil
 	}
-	if err := configureOCRRuntimePaths(); err != nil {
+	workerPath, configPath, err := configureOCRRuntimePaths()
+	if err != nil {
 		return nil, false, err
 	}
-
-	service, err := adapter.New()
+	service, err := newOCRWorkerService(workerPath, configPath)
 	if err != nil {
-		return nil, false, fmt.Errorf("初始化 GouiaOCR 失败：%w", err)
+		return nil, false, fmt.Errorf("初始化 GouiaOCR Worker 失败：%w", err)
 	}
 	ocrService = service
 	return service, true, nil
@@ -355,6 +341,12 @@ func (d *Device) OCRWithPerformance(opts OCROptions) (result *OCRResult, perf OC
 	perf.Inference = time.Since(t)
 	ocrServiceLifeMu.RUnlock()
 	if inferErr != nil {
+		ocrServiceMu.Lock()
+		if ocrService == service {
+			ocrService = nil
+		}
+		ocrServiceMu.Unlock()
+		_ = service.Close()
 		return nil, perf, fmt.Errorf("GouiaOCR ncnn 识别失败: %w", inferErr)
 	}
 
@@ -458,32 +450,18 @@ func cloneOCRResult(src *OCRResult) *OCRResult {
 	return out
 }
 
-func convertGouiaOCRResult(src gouiaocr.Result, opts OCROptions, imgW, imgH float64) *OCRResult {
+func convertGouiaOCRResult(src *ocrWorkerResult, opts OCROptions, imgW, imgH float64) *OCRResult {
 	out := emptyOCRResult()
-	regions := src.Regions
-	if len(regions) == 0 && len(src.Lines) > 0 {
-		regions = make([]gouiaocr.Region, 0, len(src.Lines))
-		for _, line := range src.Lines {
-			regions = append(regions, gouiaocr.Region{
-				Text:     line.Text,
-				CenterX:  float64(line.Box[0]+line.Box[2]) / 2,
-				CenterY:  float64(line.Box[1]+line.Box[3]) / 2,
-				Accuracy: float64(line.Confidence),
-				Box:      line.Box,
-			})
-		}
+	if src == nil {
+		return out
 	}
 
 	var textBuilder strings.Builder
-	for _, region := range regions {
+	for _, region := range src.Regions {
 		text := strings.TrimSpace(region.Text)
-		if text == "" {
+		if text == "" || (opts.SearchText != "" && !strings.Contains(text, opts.SearchText)) {
 			continue
 		}
-		if opts.SearchText != "" && !strings.Contains(text, opts.SearchText) {
-			continue
-		}
-
 		cx, cy := region.CenterX, region.CenterY
 		if cx == 0 && cy == 0 && region.Box != ([4]int{}) {
 			cx = float64(region.Box[0]+region.Box[2]) / 2
@@ -493,18 +471,20 @@ func convertGouiaOCRResult(src gouiaocr.Result, opts OCROptions, imgW, imgH floa
 			cx = math.Round((cx/imgW)*100) / 100
 			cy = math.Round((cy/imgH)*100) / 100
 		}
-
 		out.Regions = append(out.Regions, OCRRegion{
 			Text: text, CenterX: cx, CenterY: cy,
-			Accuracy: float64(region.Accuracy), Box: region.Box,
+			Accuracy: region.Accuracy, Box: region.Box,
 		})
 		textBuilder.WriteString(text)
 		textBuilder.WriteString(opts.TextPadding)
 	}
-
-	if len(out.Regions) == 0 && len(regions) == 0 && src.AllText != "" {
-		if opts.SearchText == "" || strings.Contains(src.AllText, opts.SearchText) {
-			out.AllText = src.AllText
+	if len(out.Regions) == 0 && len(src.Regions) == 0 {
+		text := src.AllText
+		if text == "" {
+			text = src.Text
+		}
+		if opts.SearchText == "" || strings.Contains(text, opts.SearchText) {
+			out.AllText = text
 		}
 	} else {
 		out.AllText = textBuilder.String()
@@ -514,86 +494,67 @@ func convertGouiaOCRResult(src gouiaocr.Result, opts OCROptions, imgW, imgH floa
 
 // configureOCRRuntimePaths finds the native Worker and either an unpacked model
 // or the v1.3.3 universal model archive. Explicit environment paths take priority.
-func configureOCRRuntimePaths() error {
+func configureOCRRuntimePaths() (string, string, error) {
 	workerPath := strings.TrimSpace(os.Getenv("GOUIAOCR_WORKER"))
 	if workerPath != "" {
 		path, err := absoluteExistingFile(workerPath)
 		if err != nil {
-			return fmt.Errorf("GOUIAOCR_WORKER 指定的 Worker 不可用：%s；%w", workerPath, err)
+			return "", "", fmt.Errorf("GOUIAOCR_WORKER 不可用：%s；%w", workerPath, err)
 		}
 		workerPath = path
 	} else {
 		workerPath = findOCRWorker()
 		if workerPath == "" {
-			return missingOCRWorkerError()
+			return "", "", missingOCRWorkerError()
 		}
 	}
 	if err := checkWorkerExecutable(workerPath); err != nil {
-		return err
+		return "", "", err
 	}
 	if err := os.Setenv("GOUIAOCR_WORKER", workerPath); err != nil {
-		return err
+		return "", "", err
 	}
 
-	configEnv := strings.TrimSpace(os.Getenv("GOUIAOCR_MODEL_CONFIG"))
-	archiveEnv := strings.TrimSpace(os.Getenv("GOUIAOCR_MODEL_ARCHIVE"))
-
-	var configPath, archivePath string
-	if configEnv != "" {
-		path, err := absoluteExistingFile(configEnv)
+	configPath := strings.TrimSpace(os.Getenv("GOUIAOCR_MODEL_CONFIG"))
+	if configPath != "" {
+		path, err := absoluteExistingFile(configPath)
 		if err != nil {
-			return fmt.Errorf("GOUIAOCR_MODEL_CONFIG 指定的模型配置不可用：%s；%w", configEnv, err)
+			return "", "", fmt.Errorf("GOUIAOCR_MODEL_CONFIG 不可用：%w", err)
 		}
 		configPath = path
-	} else {
-		configPath = findOCRModelConfig()
 	}
-
-	if archiveEnv != "" {
-		path, err := absoluteExistingFile(archiveEnv)
+	if configPath == "" || !isCompleteOCRModelDir(filepath.Dir(configPath)) {
+		archivePath := strings.TrimSpace(os.Getenv("GOUIAOCR_MODEL_ARCHIVE"))
+		if archivePath == "" {
+			archivePath = filepath.Join(filepath.Dir(workerPath), "gouiaocr-models.tar.gz")
+		}
+		if _, err := os.Stat(archivePath); err != nil {
+			archivePath = findOCRModelArchive()
+		}
+		if archivePath == "" {
+			return "", "", errors.New("找不到 gouiaocr-models.tar.gz 模型包")
+		}
+		path, err := absoluteExistingFile(archivePath)
 		if err != nil {
-			return fmt.Errorf("GOUIAOCR_MODEL_ARCHIVE 指定的模型包不可用：%s；%w", archiveEnv, err)
+			return "", "", err
 		}
 		archivePath = path
-	} else {
-		archivePath = findOCRModelArchive()
-	}
-
-	// A config.json committed in the source tree may exist without its large
-	// det/rec weights. Do not mistake that incomplete directory for an installed
-	// model; prefer the universal archive in that case.
-	if configPath != "" && !isCompleteOCRModelDir(filepath.Dir(configPath)) {
-		if archivePath == "" {
-			return fmt.Errorf("模型目录不完整：%s；缺少 det/rec 权重或 dict.txt，且没有找到 bin/gouiaocr-models.tar.gz", filepath.Dir(configPath))
+		configPath, err = extractOCRModelArchive(archivePath)
+		if err != nil {
+			return "", "", fmt.Errorf("解压 GouiaOCR 模型失败：%w", err)
 		}
-		configPath = ""
+		_ = os.Setenv("GOUIAOCR_MODEL_ARCHIVE", archivePath)
 	}
-	if configPath == "" && archivePath == "" {
-		return errors.New("已找到 GouiaOCR Worker，但没有找到完整模型。请将 bin/gouiaocr-models.tar.gz 放入 Gouia/bin/；或提供包含 det/rec 权重和 dict.txt 的 models/ppocrv6-tiny/ 目录")
+	if !isCompleteOCRModelDir(filepath.Dir(configPath)) {
+		return "", "", fmt.Errorf("OCR 模型文件不完整：%s", filepath.Dir(configPath))
 	}
-	if configPath != "" {
-		if err := os.Setenv("GOUIAOCR_MODEL_CONFIG", configPath); err != nil {
-			return err
-		}
-	} else {
-		// Do not invent a temporary config path. v1.3.3 checks whether the
-		// default/source config directory is complete and falls back to the
-		// model archive when weights are absent.
-		if err := os.Unsetenv("GOUIAOCR_MODEL_CONFIG"); err != nil {
-			return err
-		}
+	if err := os.Setenv("GOUIAOCR_MODEL_CONFIG", configPath); err != nil {
+		return "", "", err
 	}
-	if archivePath != "" {
-		if err := os.Setenv("GOUIAOCR_MODEL_ARCHIVE", archivePath); err != nil {
-			return err
-		}
-	}
-
-	// Low-memory, predictable defaults. Explicit user settings are preserved.
 	setEnvDefault("GOUIAOCR_THREADS", "1")
 	setEnvDefault("GOUIAOCR_WORKERS", "1")
 	configureOCRLibraryPath(workerPath)
-	return nil
+	return workerPath, configPath, nil
 }
 
 func setEnvDefault(key, value string) {
@@ -615,10 +576,14 @@ func findOCRWorker() string {
 	for _, root := range ocrSearchRoots() {
 		candidates := make([]string, 0, len(platformDirs)+4)
 		for _, platformDir := range platformDirs {
-			candidates = append(candidates, filepath.Join(root, "bin", platformDir, name))
+			candidates = append(candidates,
+				filepath.Join(root, "bin", platformDir, name),
+				filepath.Join(root, "bin", "gouiaocr-runtime-"+platformDir, "bin", name),
+			)
 		}
 		candidates = append(candidates,
 			filepath.Join(root, "bin", name),
+			filepath.Join(root, "bin", "gouiaocr-runtime-"+runtime.GOOS+"-"+runtime.GOARCH, "bin", name),
 			filepath.Join(root, "ocr", "bin", name),
 			filepath.Join(root, name),
 		)
@@ -661,6 +626,7 @@ func findOCRModelArchive() string {
 	for _, root := range ocrSearchRoots() {
 		candidates := []string{
 			filepath.Join(root, "bin", "gouiaocr-models.tar.gz"),
+			filepath.Join(root, "bin", "gouiaocr-runtime-"+runtime.GOOS+"-"+runtime.GOARCH, "bin", "gouiaocr-models.tar.gz"),
 			filepath.Join(root, "gouiaocr-models.tar.gz"),
 			filepath.Join(root, "models", "gouiaocr-models.tar.gz"),
 			filepath.Join(root, "ocr", "bin", "gouiaocr-models.tar.gz"),
@@ -825,6 +791,316 @@ func missingOCRWorkerError() error {
 		"没有找到当前平台的 GouiaOCR 原生程序（%s/%s）。请将对应平台的 %s 放入 Gouia/bin/ 或 Gouia/bin/%s-%s/；也可以设置 GOUIAOCR_WORKER 或 GOUIAOCR_HOME。Worker 必须针对当前操作系统和 CPU 架构单独编译",
 		runtime.GOOS, runtime.GOARCH, name, runtime.GOOS, runtime.GOARCH,
 	)
+}
+
+// The worker protocol is implemented here so Gouia has no GouiaOCR Go module dependency.
+type ocrWorkerService struct {
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+	closed bool
+}
+
+type ocrWorkerRegion struct {
+	Text     string  `json:"text"`
+	CenterX  float64 `json:"centerX"`
+	CenterY  float64 `json:"centerY"`
+	Accuracy float64 `json:"accuracy"`
+	Box      [4]int  `json:"box"`
+}
+
+type ocrWorkerResult struct {
+	Text    string            `json:"text"`
+	AllText string            `json:"allText"`
+	Regions []ocrWorkerRegion `json:"regions"`
+	Error   string            `json:"error"`
+}
+
+func newOCRWorkerService(workerPath, configPath string) (*ocrWorkerService, error) {
+	cmd := exec.Command(workerPath, configPath)
+	cmd.Dir = filepath.Dir(configPath)
+	cmd.Env = os.Environ()
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("创建 Worker stdin 失败：%w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("创建 Worker stdout 失败：%w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("启动 Worker 失败：%w", err)
+	}
+	s := &ocrWorkerService{cmd: cmd, stdin: stdin, stdout: bufio.NewReaderSize(stdout, 64*1024)}
+	line, err := s.readLineTimeout(ocrCallTimeout)
+	if err != nil {
+		_ = s.killLocked()
+		return nil, fmt.Errorf("读取 Worker READY 失败：%w", err)
+	}
+	var ready struct {
+		Ready bool   `json:"ready"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(line, &ready); err != nil {
+		_ = s.killLocked()
+		return nil, fmt.Errorf("Worker READY JSON 无效：%w", err)
+	}
+	if !ready.Ready {
+		_ = s.killLocked()
+		if ready.Error == "" {
+			ready.Error = "ncnn 模型初始化失败"
+		}
+		return nil, errors.New(ready.Error)
+	}
+	return s, nil
+}
+
+func (s *ocrWorkerService) RecognizeBytes(ctx context.Context, data []byte) (*ocrWorkerResult, error) {
+	if len(data) == 0 {
+		return nil, errors.New("OCR 图片数据为空")
+	}
+	if len(data) > 64<<20 {
+		return nil, errors.New("OCR 图片超过 64 MiB Worker 限制")
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("解析 OCR 图片头失败：%w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, errors.New("OCR 图片尺寸无效")
+	}
+	header, err := json.Marshal(struct {
+		Cmd    string `json:"cmd"`
+		Size   int    `json:"size"`
+		Width  int    `json:"width"`
+		Height int    `json:"height"`
+		Format string `json:"format"`
+	}{"ocr", len(data), cfg.Width, cfg.Height, strings.ToLower(format)})
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.cmd == nil || s.cmd.Process == nil {
+		return nil, errors.New("OCR Worker 已关闭")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	watchDone := make(chan struct{})
+	watchExited := make(chan struct{})
+	go func() {
+		defer close(watchExited)
+		select {
+		case <-ctx.Done():
+			_ = s.cmd.Process.Kill()
+		case <-watchDone:
+		}
+	}()
+	writeErr := func() error {
+		if _, e := s.stdin.Write(append(header, '\n')); e != nil {
+			return e
+		}
+		if _, e := s.stdin.Write(data); e != nil {
+			return e
+		}
+		_, e := s.stdin.Write([]byte{'\n'})
+		return e
+	}()
+	if writeErr != nil {
+		close(watchDone)
+		<-watchExited
+		_ = s.killLocked()
+		return nil, fmt.Errorf("发送 OCR 请求失败：%w", writeErr)
+	}
+	line, readErr := s.readLineContext(ctx, ocrCallTimeout)
+	close(watchDone)
+	<-watchExited
+	if readErr != nil {
+		_ = s.killLocked()
+		return nil, fmt.Errorf("读取 OCR 结果失败：%w", readErr)
+	}
+	var result ocrWorkerResult
+	if err := json.Unmarshal(line, &result); err != nil {
+		_ = s.killLocked()
+		return nil, fmt.Errorf("OCR Worker 返回 JSON 无效：%w", err)
+	}
+	if result.Error != "" {
+		return nil, errors.New(result.Error)
+	}
+	if result.Regions == nil {
+		result.Regions = []ocrWorkerRegion{}
+	}
+	if result.AllText == "" {
+		result.AllText = result.Text
+	}
+	return &result, nil
+}
+
+func (s *ocrWorkerService) readLineTimeout(timeout time.Duration) ([]byte, error) {
+	type response struct {
+		b   []byte
+		err error
+	}
+	ch := make(chan response, 1)
+	go func() { b, err := s.stdout.ReadBytes('\n'); ch <- response{b, err} }()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		return bytes.TrimSpace(r.b), r.err
+	case <-t.C:
+		if s.cmd != nil && s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		return nil, errors.New("Worker 响应超时")
+	}
+}
+
+func (s *ocrWorkerService) readLineContext(ctx context.Context, timeout time.Duration) ([]byte, error) {
+	type response struct {
+		b   []byte
+		err error
+	}
+	ch := make(chan response, 1)
+	go func() { b, err := s.stdout.ReadBytes('\n'); ch <- response{b, err} }()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		return bytes.TrimSpace(r.b), r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-t.C:
+		return nil, errors.New("Worker 响应超时")
+	}
+}
+
+func (s *ocrWorkerService) killLocked() error {
+	if s == nil || s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.stdin != nil {
+		_ = s.stdin.Close()
+	}
+	if s.cmd != nil && s.cmd.Process != nil {
+		_ = s.cmd.Process.Kill()
+		_ = s.cmd.Wait()
+	}
+	return nil
+}
+
+func (s *ocrWorkerService) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	if s.stdin != nil {
+		_, _ = io.WriteString(s.stdin, `{"cmd":"quit"}`+"\n")
+		_ = s.stdin.Close()
+	}
+	if s.cmd == nil {
+		s.closed = true
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.cmd.Wait() }()
+	select {
+	case err := <-done:
+		s.closed = true
+		return err
+	case <-time.After(3 * time.Second):
+		if s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		<-done
+		s.closed = true
+		return nil
+	}
+}
+
+func extractOCRModelArchive(archivePath string) (string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(cache, "gouiaocr", "ppocrv6-tiny")
+	config := filepath.Join(target, "config.json")
+	if isCompleteOCRModelDir(target) {
+		return config, nil
+	}
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return "", err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	root, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	for {
+		h, e := tr.Next()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return "", e
+		}
+		name := filepath.Clean(filepath.FromSlash(h.Name))
+		if name == "." || filepath.IsAbs(name) || name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("模型归档包含非法路径：%s", h.Name)
+		}
+		dst := filepath.Join(root, name)
+		rel, e := filepath.Rel(root, dst)
+		if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("模型路径越界：%s", h.Name)
+		}
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if e := os.MkdirAll(dst, 0o755); e != nil {
+				return "", e
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if e := os.MkdirAll(filepath.Dir(dst), 0o755); e != nil {
+				return "", e
+			}
+			out, e := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+			if e != nil {
+				return "", e
+			}
+			_, copyErr := io.Copy(out, io.LimitReader(tr, h.Size))
+			closeErr := out.Close()
+			if copyErr != nil {
+				return "", copyErr
+			}
+			if closeErr != nil {
+				return "", closeErr
+			}
+		}
+	}
+	if !isCompleteOCRModelDir(target) {
+		return "", fmt.Errorf("模型归档解压后文件不完整：%s", target)
+	}
+	return config, nil
 }
 
 // logOCRInitFailure prints only a changed, actionable initialization error.
