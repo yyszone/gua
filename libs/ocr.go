@@ -820,9 +820,8 @@ type ocrWorkerResult struct {
 func newOCRWorkerService(workerPath, configPath string) (*ocrWorkerService, error) {
 	cmd := exec.Command(workerPath, configPath)
 	cmd.Dir = filepath.Dir(configPath)
-	cmd.Stderr = io.Discard
 	cmd.Env = os.Environ()
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = io.Discard
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("创建 Worker stdin 失败：%w", err)
